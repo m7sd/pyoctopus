@@ -78,9 +78,9 @@ def test_privilege_check_never_runs_commands(fake_runner):
 
 def test_firewalld_conflict(fake_runner):
     which = lambda name, path=None: f"/usr/bin/{name}"
-    fake_runner.script(["systemctl", "is-active", "firewalld"], stdout="active\n")
+    fake_runner.script(["systemctl", "is-active", "--", "firewalld.service"], stdout="active\n")
     assert check_firewall_conflict(fake_runner, which).status == "warning"
-    fake_runner.script(["systemctl", "is-active", "firewalld"], stdout="inactive\n", returncode=3)
+    fake_runner.script(["systemctl", "is-active", "--", "firewalld.service"], stdout="inactive\n", returncode=3)
     assert check_firewall_conflict(fake_runner, which).status == "ok"
     assert check_firewall_conflict(fake_runner, lambda name, path=None: None).status == "ok"
     assert all(not privileged for _, privileged in fake_runner.calls)

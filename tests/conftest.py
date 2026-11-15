@@ -392,6 +392,101 @@ def ssh_sim(fake_runner: FakeRunner, tmp_path: Path) -> dict:
     return state
 
 
+def _unit(load="loaded", active="active", sub="running", file="enabled", desc="", can_start=True, can_stop=True,
+          listed=True):
+    return {"load": load, "active": active, "sub": sub, "file": file, "desc": desc, "can_start": can_start,
+            "can_stop": can_stop, "listed": listed}
+
+
+def default_units():
+    return {
+        "cron.service": _unit(desc="Regular background program processing daemon"),
+        "ssh.service": _unit(desc="OpenBSD Secure Shell server"),
+        "systemd-journald.service": _unit(file="static", desc="Journal Service"),
+        "nginx.service": _unit(active="inactive", sub="dead", file="disabled", desc="A high performance web server"),
+        "apache2.service": _unit(active="failed", sub="failed", desc="The Apache HTTP Server"),
+        "getty@tty1.service": _unit(desc="Getty on tty1"),
+        "oneshot.service": _unit(active="inactive", sub="dead", file="static", desc="One-shot job"),
+        "locked.service": _unit(active="inactive", sub="dead", file="disabled", desc="Refuses manual start",
+                                can_start=False),
+        "masked.service": _unit(load="masked", active="inactive", sub="dead", file="masked", desc=""),
+        "backup.service": _unit(active="inactive", sub="dead", file="disabled", desc="Nightly backup", listed=False),
+        "getty@.service": _unit(file="enabled", listed=False),
+    }
+
+
+@pytest.fixture
+def systemd_sim(fake_runner: FakeRunner) -> dict:
+    """A stateful stand-in for systemctl. state["units"] maps unit -> properties; changes need privileged=True.
+
+    state["fail"][action] = (returncode, stderr) makes that action fail without changing anything;
+    state["no_effect"] = {actions} makes them report success but change nothing (for verification tests).
+    Nothing reaches the real systemd.
+    """
+    state = {"units": default_units(), "fail": {}, "no_effect": set(), "changes": []}
+    real_run = fake_runner.run
+
+    def result(argv, out="", code=0, err="", outcome=Outcome.SUCCESS, privileged=False):
+        effective = ("sudo", "-n", "--", *argv) if privileged else tuple(argv)
+        return CommandResult(effective, code, out, err, 2, outcome, privileged)
+
+    def run(argv, *, privileged=False, timeout=None, input_text=None, as_user=None):
+        argv = list(argv)
+        if not argv or argv[0] != "systemctl":
+            return real_run(argv, privileged=privileged, timeout=timeout, input_text=input_text, as_user=as_user)
+        from pyoctopus.core.command_rules import systemctl as rule
+        rule(argv[1:])                                               # the sim only answers allowed shapes
+        fake_runner.calls.append((tuple(argv), privileged))
+        units = state["units"]
+        verb = argv[1]
+        if verb == "list-units":
+            wanted = None if "--all" in argv else ("running", "failed")
+            lines = []
+            for name, u in units.items():
+                if not u["listed"] or (wanted and u["sub"] not in wanted and u["active"] != "failed"):
+                    continue
+                marker = "● " if u["active"] == "failed" else ""
+                lines.append(f"{marker}{name} {u['load']} {u['active']} {u['sub']} {u['desc']}".rstrip())
+            return result(argv, "\n".join(lines) + "\n")
+        if verb == "list-unit-files":
+            lines = [f"{n} {u['file']} enabled" for n, u in units.items() if "@tty" not in n and u["file"]]
+            return result(argv, "\n".join(lines) + "\n")
+        unit = argv[-1]
+        u = units.get(unit)
+        if verb == "show":
+            if u is None:
+                return result(argv, f"Id={unit}\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+                                    "UnitFileState=\nDescription=\nCanStart=no\nCanStop=yes\n")
+            return result(argv, f"Id={unit}\nLoadState={u['load']}\nActiveState={u['active']}\nSubState={u['sub']}\n"
+                                f"UnitFileState={u['file']}\nDescription={u['desc']}\n"
+                                f"CanStart={'yes' if u['can_start'] else 'no'}\nCanStop={'yes' if u['can_stop'] else 'no'}\n"
+                                f"FragmentPath=/usr/lib/systemd/system/{unit}\nMainPID={'1234' if u['active'] == 'active' else '0'}\n")
+        if verb == "status":
+            if u is None:
+                return result(argv, "", 4, f"Unit {unit} could not be found.", Outcome.FAILURE)
+            text = f"● {unit} - {u['desc']}\n     Loaded: {u['load']}\n     Active: {u['active']} ({u['sub']})\n"
+            return result(argv, text, 0 if u["active"] == "active" else 3,
+                          outcome=Outcome.SUCCESS if u["active"] == "active" else Outcome.FAILURE)
+        assert privileged, f"systemctl {verb} must be run with sudo"
+        state["changes"].append((verb, unit))
+        if verb in state["fail"]:
+            code, err = state["fail"][verb]
+            return result(argv, "", code, err, Outcome.FAILURE, privileged=True)
+        if verb not in state["no_effect"]:
+            if verb in ("start", "restart"):
+                u.update(active="active", sub="running")
+            elif verb == "stop":
+                u.update(active="inactive", sub="dead")
+            elif verb == "enable":
+                u["file"] = "enabled"
+            elif verb == "disable":
+                u["file"] = "disabled"
+        return result(argv, "", privileged=True)
+
+    fake_runner.run = run
+    return state
+
+
 NSS_ONLY_ACCOUNTS = {"ldapuser"}      # pretend these exist in another NSS source (LDAP …)
 
 
@@ -415,6 +510,7 @@ def app_context(settings: Settings, db: Database, audit: AuditService, fake_runn
     # Fakes for the two host lookups: NSS, and whether a home directory exists (under tmp_path).
     ctx.attach_account_admin(frozenset({"tester"}), nss_exists=lambda name: name in NSS_ONLY_ACCOUNTS,
                              path_exists=lambda path: (tmp_path / "fake-root" / path.lstrip("/")).exists())
+    ctx.attach_service_admin()
     return ctx
 
 

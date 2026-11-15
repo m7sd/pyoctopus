@@ -31,30 +31,30 @@ def make_runner(recorder, *, euid=1000, which=which_all, allowed=("systemctl", "
 
 def test_success_uses_argument_list_without_shell():
     rec = Recorder(stdout="active\n")
-    result = make_runner(rec).run(["systemctl", "is-active", "ssh"])
+    result = make_runner(rec).run(["systemctl", "is-active", "--", "ssh.service"])
     argv, kwargs = rec.calls[0]
-    assert argv == ["systemctl", "is-active", "ssh"]
+    assert argv == ["systemctl", "is-active", "--", "ssh.service"]
     assert kwargs["shell"] is False
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["env"] == {"PATH": SAFE_PATH, "LC_ALL": "C", "LANG": "C"}
     assert kwargs["timeout"] == 15.0
     assert result.ok and result.outcome is Outcome.SUCCESS
     assert result.stdout == "active\n"
-    assert result.argv == ("systemctl", "is-active", "ssh")
+    assert result.argv == ("systemctl", "is-active", "--", "ssh.service")
 
 
 def test_privileged_command_is_prefixed_with_non_interactive_sudo():
     rec = Recorder()
-    result = make_runner(rec).run(["systemctl", "restart", "ssh"], privileged=True)
-    assert rec.calls[0][0] == ["sudo", "-n", "--", "systemctl", "restart", "ssh"]
+    result = make_runner(rec).run(["systemctl", "restart", "--", "ssh.service"], privileged=True)
+    assert rec.calls[0][0] == ["sudo", "-n", "--", "systemctl", "restart", "--", "ssh.service"]
     assert rec.calls[0][1]["timeout"] == 60.0
     assert result.privileged
 
 
 def test_root_does_not_use_sudo():
     rec = Recorder()
-    make_runner(rec, euid=0).run(["systemctl", "restart", "ssh"], privileged=True)
-    assert rec.calls[0][0] == ["systemctl", "restart", "ssh"]
+    make_runner(rec, euid=0).run(["systemctl", "restart", "--", "ssh.service"], privileged=True)
+    assert rec.calls[0][0] == ["systemctl", "restart", "--", "ssh.service"]
 
 
 @pytest.mark.parametrize("argv", [[], ["rm", "-rf", "/"], ["/usr/bin/systemctl", "status"], ["bash", "-c", "id"],
@@ -68,7 +68,7 @@ def test_disallowed_commands_raise_and_never_execute(argv):
 
 def test_missing_binary_returns_error_result():
     rec = Recorder()
-    result = make_runner(rec, which=lambda name, path=None: None).run(["systemctl", "status"])
+    result = make_runner(rec, which=lambda name, path=None: None).run(["systemctl", "--version"])
     assert result.outcome is Outcome.ERROR
     assert "not found" in result.stderr
     assert result.returncode is None
@@ -78,31 +78,31 @@ def test_missing_binary_returns_error_result():
 def test_missing_sudo_for_privileged_command():
     rec = Recorder()
     which = lambda name, path=None: None if name == "sudo" else f"/usr/bin/{name}"
-    result = make_runner(rec, which=which).run(["systemctl", "stop", "x"], privileged=True)
+    result = make_runner(rec, which=which).run(["systemctl", "stop", "--", "x.service"], privileged=True)
     assert result.outcome is Outcome.ERROR
     assert "sudo" in result.stderr
 
 
 def test_timeout_is_reported():
     rec = Recorder(raises=subprocess.TimeoutExpired(["systemctl"], 2))
-    result = make_runner(rec).run(["systemctl", "status"], timeout=2)
+    result = make_runner(rec).run(["systemctl", "--version"], timeout=2)
     assert result.outcome is Outcome.TIMEOUT
     assert "timed out after 2 seconds" in result.stderr
 
 
 def test_permission_error_is_denied():
     rec = Recorder(raises=PermissionError("no"))
-    assert make_runner(rec).run(["systemctl", "status"]).outcome is Outcome.DENIED
+    assert make_runner(rec).run(["systemctl", "--version"]).outcome is Outcome.DENIED
 
 
 def test_os_error_is_error():
     rec = Recorder(raises=OSError("exec format error"))
-    assert make_runner(rec).run(["systemctl", "status"]).outcome is Outcome.ERROR
+    assert make_runner(rec).run(["systemctl", "--version"]).outcome is Outcome.ERROR
 
 
 def test_non_zero_exit_is_failure():
     rec = Recorder(returncode=3, stderr="inactive")
-    result = make_runner(rec).run(["systemctl", "is-active", "x"])
+    result = make_runner(rec).run(["systemctl", "is-active", "--", "x.service"])
     assert result.outcome is Outcome.FAILURE
     assert result.returncode == 3
 
@@ -126,7 +126,7 @@ def test_sudo_like_text_from_unprivileged_command_is_plain_failure():
 
 def test_input_text_is_passed_and_stdin_not_devnull():
     rec = Recorder()
-    make_runner(rec).run(["systemctl", "status"], input_text="data")
+    make_runner(rec).run(["systemctl", "--version"], input_text="data")
     kwargs = rec.calls[0][1]
     assert kwargs["input"] == "data"
     assert kwargs["stdin"] is None
@@ -147,7 +147,7 @@ def test_refresh_sudo_credentials_failure():
 
 def test_output_is_decoded_as_utf8_with_replacement():
     rec = Recorder()
-    make_runner(rec).run(["systemctl", "status"])
+    make_runner(rec).run(["systemctl", "--version"])
     kwargs = rec.calls[0][1]
     assert kwargs["encoding"] == "utf-8"
     assert kwargs["errors"] == "replace"

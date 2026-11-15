@@ -248,7 +248,7 @@ HelpScreen, UserDetailsScreen {
     margin-left: 1;
 }
 
-#user-actions {
+#svc-actions, #user-actions {
     height: 1;
     color: $text-muted;
 }
@@ -258,4 +258,24 @@ HelpScreen, UserDetailsScreen {
 #key-list {
     height: auto;
     max-height: 8;
+}
+
+/* ---- Service Management (ui/screens/services.py) */
+
+#services-table {
+    height: 1fr;
+}
+
+#svc-status {
+    height: auto;
+    max-height: 3;
+    color: $text-muted;
+}
+
+#svc-details-body {
+    height: 1fr;
+}
+
+ServiceDetailsScreen, LifecycleDialog {
+    align: center middle;
 }

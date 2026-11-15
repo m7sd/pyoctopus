@@ -2,11 +2,12 @@
 
 A terminal-based Linux administration system with integrated security management features, for single-host Ubuntu and Debian systems. Final Year Project.
 
-**Status: Stage 4.6.** User & Access Management (module 3) covers all seven required capabilities: account information; creating, locking/unlocking, disabling/enabling and deleting local users; group membership; sudo-group membership; and SSH public keys. Modifying an account's comment or login shell is not exposed in the interface yet.
+**Status: Stage 5.1.** Service Management (module 4) is in progress: systemd services can be inspected, started, stopped, restarted, enabled and disabled. User & Access Management (module 3) covers all seven required capabilities: account information; creating, locking/unlocking, disabling/enabling and deleting local users; group membership; sudo-group membership; and SSH public keys. Modifying an account's comment or login shell is not exposed in the interface yet.
 
 - **Done:** the foundation (database, audit trail, command runner, validation), the **Dashboard** (CPU, memory, disk, active users, running services, firewall state and overall system health) and **System Monitoring** (CPU, memory, disks, network, connections, processes, sessions, and confirmed process termination).
 - **In progress (Stage 4):** **User & Access** — a Users and Groups screen (UIDs, groups and memberships, homes, shells, human/system accounts; password lock and expiry state when sudo is authenticated), a details view, **user creation** (`c`), **password lock/unlock and account disable/enable** (`l`) and **deletion** (`d`: type the account name; the home directory is kept unless you opt in and type its path), **group membership** (`g`), **sudo-group membership** (`s`) and **SSH public keys** (`k`: list, add one pasted public key, remove one; done by a fixed helper running as that user). Every change shows the exact command, asks first and is audited.
-- **Not yet built:** modules 4–7 (Service Management, Firewall, Security, and Audit & Reporting) are still placeholders, planned for later development stages.
+- **In progress (Stage 5):** **Service Management** — a filterable list of systemd services (load, active and sub state, boot state, description), details (`systemctl show` and `status`), start / stop / restart (`s`) and enable / disable at boot (`e`). Protected core services (journald, logind, udev, D-Bus, polkit, networking, sshd, the display manager, tty1 …) cannot be stopped or disabled; restarting them needs confirming a high-risk warning.
+- **Not yet built:** modules 5–7 (Firewall, Security, and Audit & Reporting) are still placeholders, planned for later development stages.
 
 Module numbers (1–7, also the shortcut keys) are not development stages: Dashboard and System Monitoring (modules 1 and 2) were built in Stage 3.
 
@@ -52,6 +53,7 @@ PyOctopus opens straight onto the Dashboard and is fully usable from the keyboar
 | `g` | User & Access › Users: add to / remove from a supplementary group |
 | `s` | User & Access › Users: grant / revoke membership of the sudo group |
 | `k` | User & Access › Users: SSH public keys (`a` add, `d` remove in the key list) |
+| `s` / `e` | Service Management: start / stop / restart · enable / disable at boot (needs sudo; asks first) |
 | `s` / `t` | System Monitoring › Processes: change sort / terminate the selected process (asks for confirmation) |
 | `←` `→` `Enter` / `y` `n` | Dialogs: choose a button and press it / confirm or cancel (Cancel is selected first) |
 | `a` | Authenticate sudo |

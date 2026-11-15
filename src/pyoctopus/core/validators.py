@@ -116,6 +116,22 @@ def validate_unit_name(value: str) -> str:
     return text
 
 
+# A service unit: NAME.service or NAME@INSTANCE.service (systemd escapes such as \x2d allowed).
+# No wildcards, paths or option-like names; a bare template (NAME@.service) is refused, because
+# commands act on instances. At most 255 characters (systemd's limit).
+_SERVICE_UNIT = re.compile(r"[A-Za-z0-9_.:\\-]+(?:@[A-Za-z0-9_.:\\-]+)?\.service")
+
+
+def validate_service_unit(value: str) -> str:
+    """Validate a systemd service unit name for systemctl (exactly, without adding a suffix)."""
+    if not isinstance(value, str):
+        raise ValidationError("Service name must be text.")
+    if (not value or len(value) > 255 or value.startswith(("-", ".", "@")) or ".." in value
+            or not _SERVICE_UNIT.fullmatch(value)):
+        raise ValidationError(f"Invalid service unit '{value}': expected NAME.service or NAME@INSTANCE.service.")
+    return value
+
+
 def validate_pid(value: str | int) -> int:
     text = str(value).strip()
     if not _ASCII_DIGITS.fullmatch(text) or int(text) < 1:

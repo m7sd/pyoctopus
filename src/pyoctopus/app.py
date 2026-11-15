@@ -22,13 +22,15 @@ from pyoctopus.ui.screens.dashboard import DashboardView
 from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.ui.screens.monitoring import MonitoringView
 from pyoctopus.ui.screens.placeholder import ModulePlaceholder
+from pyoctopus.ui.screens.services import ServicesView
 from pyoctopus.ui.screens.users import AccountsView
 from pyoctopus.ui.widgets.brand import NAME, TAGLINE
 from pyoctopus.ui.widgets.help import HelpScreen
 
 log = logging.getLogger(__name__)
 
-LIVE_VIEWS = {"dashboard": DashboardView, "monitoring": MonitoringView, "users": AccountsView}
+LIVE_VIEWS = {"dashboard": DashboardView, "monitoring": MonitoringView, "users": AccountsView,
+              "services": ServicesView}
 
 
 class ModuleMenu(ListView):
@@ -127,6 +129,12 @@ class PyOctopusApp(App):
 
     @staticmethod
     def _focus_first(container: Widget) -> None:
+        # A view may name its first focus stop (e.g. its table rather than a filter field, which would
+        # otherwise swallow the next number key as text).
+        initial = getattr(container, "initial_focus", None)
+        if initial:
+            container.query_one(initial).focus()
+            return
         if container.focusable:
             container.focus()
             return

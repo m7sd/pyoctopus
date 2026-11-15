@@ -38,7 +38,7 @@ MODULES: tuple[ModuleInfo, ...] = (
         "Lock and unlock accounts",
         "Add and remove supplementary group membership",
     )),
-    ModuleInfo("4", "services", "Service Management", None, (
+    ModuleInfo("4", "services", "Service Management", 5, (
         "List systemd services with active/enabled state",
         "Start, stop, restart, enable and disable services",
         "Service status and recent journal entries",

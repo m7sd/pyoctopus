@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 
 from pyoctopus.core import ssh_key_helper
 from pyoctopus.core.errors import CommandNotAllowed, ValidationError
-from pyoctopus.core.validators import validate_gecos, validate_group_name, validate_username
+from pyoctopus.core.validators import validate_gecos, validate_group_name, validate_service_unit, validate_username
 
 # Membership of these groups is equivalent to root (raw disks, kernel memory, password hashes).
 BLOCKED_GROUPS = frozenset({"root", "shadow", "disk", "kmem"})
@@ -203,6 +203,39 @@ def sshd(args: Sequence[str]) -> None:
         raise CommandNotAllowed(str(exc)) from None
 
 
+# ---- systemctl (Service Management, Stage 5.1; the dashboard and preflight use the read-only shapes)
+
+SYSTEMCTL_PROPERTIES = ("Id,LoadState,ActiveState,SubState,UnitFileState,Description,CanStart,CanStop,"
+                        "FragmentPath,MainPID")
+SYSTEMCTL_FIXED = (
+    ("--version",),
+    ("list-units", "--type=service", "--state=running,failed", "--no-legend", "--no-pager", "--plain"),
+    ("list-units", "--type=service", "--all", "--no-legend", "--no-pager", "--plain"),
+    ("list-unit-files", "--type=service", "--no-legend", "--no-pager"),
+)
+# Followed by "-- UNIT.service". Read-only first, then the five state changes (run with sudo).
+SYSTEMCTL_UNIT_SHAPES = (
+    ("is-active",), ("is-enabled",), ("status", "--no-pager", "--lines=20"),
+    ("show", f"--property={SYSTEMCTL_PROPERTIES}"),
+    ("start",), ("stop",), ("restart",), ("enable",), ("disable",),
+)
+
+
+def systemctl(args: Sequence[str]) -> None:
+    """Only the shapes above: never mask/unmask, daemon-reload, isolate, reboot/poweroff/halt,
+    a target or a wildcard, and every unit is a validated NAME[@INSTANCE].service after '--'."""
+    if tuple(args) in SYSTEMCTL_FIXED:
+        return
+    for shape in SYSTEMCTL_UNIT_SHAPES:
+        if tuple(args[:-2]) == shape and len(args) == len(shape) + 2 and args[-2] == "--":
+            try:
+                validate_service_unit(args[-1])
+            except ValidationError as exc:
+                raise CommandNotAllowed(str(exc)) from None
+            return
+    raise _refuse("systemctl", args)
+
+
 # Commands that may run only as a (non-root) target user, never as root; see CommandRunner.build_argv.
 AS_USER_ONLY = frozenset({"python3"})
 
@@ -215,4 +248,5 @@ ARGUMENT_RULES: dict[str, Rule] = {
     "chage": chage,
     "python3": python3,
     "sshd": sshd,
+    "systemctl": systemctl,
 }

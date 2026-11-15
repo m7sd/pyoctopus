@@ -108,7 +108,7 @@ def check_privileges(status: PrivilegeStatus) -> list[PreflightCheck]:
 def check_firewall_conflict(runner: Runner, which: Callable[..., str | None]) -> PreflightCheck:
     if not which("firewall-cmd", path=SAFE_PATH):
         return PreflightCheck("firewall_backend", "ok", "firewalld not installed; UFW is the only firewall frontend.")
-    result = runner.run(["systemctl", "is-active", "firewalld"], timeout=10)
+    result = runner.run(["systemctl", "is-active", "--", "firewalld.service"], timeout=10)
     if result.stdout.strip() == "active":
         return PreflightCheck("firewall_backend", "warning",
                               "firewalld is active. PyOctopus manages UFW; running both firewall frontends conflicts.")

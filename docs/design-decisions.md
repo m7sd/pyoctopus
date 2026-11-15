@@ -361,6 +361,31 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
   - On Ubuntu 24.04+, `usermod --unlock` on a password-less (`!`) account exits 0 but leaves it locked. PyOctopus's verification reports "not unlocked as expected", and the test now expects exactly that; a separate test does a real lock/unlock round trip on an account with a password.
   - `ssh.service` is socket-activated and inactive from the console, so the services test checks `systemd-journald.service` instead.
 
+## Stage 5.1: Service Management (module 4)
+
+- **A `systemctl` argument rule** (`core/command_rules.py`). `systemctl` had been allowlisted without one; it now runs only in fixed shapes:
+  - the four listing forms the app uses (`--version`, the dashboard's `list-units --state=running,failed`, `list-units --all`, `list-unit-files`);
+  - per unit, always `-- NAME[@INSTANCE].service`: `is-active`, `is-enabled`, `status --no-pager --lines=20`, `show --property=<fixed list>`, and the five changes `start`, `stop`, `restart`, `enable`, `disable`.
+  - **Refused:** `mask`/`unmask`, `daemon-reload`/`daemon-reexec`, `isolate`, `reboot`/`poweroff`/`halt`/`kexec`, `kill`, `edit`, `set-property`; targets, sockets and wildcards; bare templates (`getty@.service`); extra flags (`--now`, `--force`, `--user`, `-H`); several units at once.
+  - `validate_service_unit` allows systemd's escapes (`\x2d`) and caps names at 255 characters.
+  - Preflight's firewalld check now uses the strict form `is-active -- firewalld.service`.
+- **Policy** (`services/service_policy.py`, pure functions):
+  - **Protected services** can never be stopped or disabled. That is the list in the requirements (journald, logind, udevd, dbus, polkit, NetworkManager, networkd, resolved, ssh, sshd, gdm, getty@tty1) plus `dbus-broker`, `gdm3` (Debian's name), `systemd-user-sessions` and every `user@…` / `user-runtime-dir@…` instance, since each would cut off logins or sessions.
+  - Restarting a protected service is allowed after a **HIGH RISK** warning. For sshd: existing sessions survive, but a bad configuration could block new logins, so run `sudo sshd -t` first. Stopping it would block every new login, which is why stop is refused and restart is not.
+  - **No-op and impossible actions are refused with the reason:** starting an active unit, stopping an inactive one, restarting an inactive one (use start), and units that refuse manual start/stop (`CanStart`/`CanStop`).
+  - **Boot changes** apply only to `enabled` ↔ `disabled`. `static`, `indirect`, `generated`, `transient`, `alias`, `linked`, `enabled-runtime`, `masked` and `bad` are explained instead. Masked and not-loaded units are never changed (PyOctopus does not unmask).
+- **Plan → confirm → execute** (`services/service_admin.py`):
+  - The same pattern as account changes. The plan reads `systemctl show`. `execute` reads it again and re-checks the policy, checks that sudo is still authenticated, runs the command once (never retried), then reads the state again: a transition that did not happen is reported, and so is a failure that changed the state anyway.
+  - **Audit:** `service.start` / `stop` / `restart` / `enable` / `disable` (module `services`), with the before and after states in the details. A declined confirmation is recorded as `cancelled`; closing the chooser records nothing.
+- **Listing.** `list-units --all` (loaded units) is merged with `list-unit-files` (boot states), so a disabled service that is not loaded still appears, as `not-loaded`. Reading needs no sudo; `systemctl status` exits 3 for inactive units and its output is still shown.
+- **UI** (`ui/screens/services.py`):
+  - A filterable table with protected units in bold, a details view, the `s` chooser (refused actions disabled, with the reason) and the `e` toggle. The hint line `/ filter  s start/stop  e boot  ⏎ details  r refresh` fits 80 columns, and `?` help lists the keys.
+  - **Initial focus.** The view opens with focus on the table, not the filter: the app's `_focus_first` now honours a view's `initial_focus`. Otherwise the filter would take the next number key as text.
+  - A method named `_render` clashed with Textual's internal `Widget._render` and was renamed.
+- **Tests.**
+  - `systemd_sim` is a stateful fake `systemctl` that answers only shapes the rule accepts and requires sudo for changes.
+  - The VM tests in `tests/integration/test_vm_services.py` are read-only: they list, read and build plans, but never change a service.
+
 ## ServAnvil ideas deliberately not adopted
 
 - **Running the whole application as root.** It conflicts with least privilege.

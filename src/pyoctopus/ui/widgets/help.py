@@ -54,6 +54,13 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("k", "Users: SSH public keys (in the list: a add, d remove the highlighted key)"),
         ("r", "Refresh, including password and expiry state (when sudo is authenticated)"),
     )),
+    ("Service Management", (
+        ("/", "Filter services by name, state or description"),
+        ("Enter", "Details of the selected service (systemctl show and status)"),
+        ("s", "Start / stop / restart (needs sudo; refused actions are shown with the reason)"),
+        ("e", "Enable / disable at boot (needs sudo; asks first)"),
+        ("r", "Refresh the service list"),
+    )),
     ("Dialogs", (
         ("← → / Tab", "Move between buttons (Cancel is selected first)"),
         ("Enter", "Press the selected button"),

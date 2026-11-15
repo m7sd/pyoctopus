@@ -15,6 +15,7 @@ from pyoctopus.services.alerts import ThresholdAlerter
 from pyoctopus.services.audit import AuditService
 from pyoctopus.services.firewall_status import UfwStatusReader
 from pyoctopus.services.monitoring import ProcessTerminator, SystemMonitor
+from pyoctopus.services.service_admin import ServiceAdmin
 from pyoctopus.services.service_status import ServiceStatusReader
 from pyoctopus.services.user_admin import AccountAdmin
 
@@ -36,6 +37,8 @@ class AppContext:
     accounts: AccountReader
     # Set by attach_account_admin(): it needs this context's live sudo state.
     account_admin: AccountAdmin | None = field(default=None)
+    # Set by attach_service_admin() (Service Management, Stage 5.1).
+    service_admin: ServiceAdmin | None = field(default=None)
 
     @property
     def sudo_available(self) -> bool:
@@ -50,6 +53,10 @@ class AppContext:
             ProtectionPolicy(session_users), sudo_available=lambda: self.sudo_available,
             logged_in=lambda: logged_in_users(self.monitor), **overrides)
         return self.account_admin
+
+    def attach_service_admin(self) -> ServiceAdmin:
+        self.service_admin = ServiceAdmin(self.runner, self.audit, sudo_available=lambda: self.sudo_available)
+        return self.service_admin
 
     def set_sudo_cached(self, cached: bool) -> None:
         self.privileges = replace(self.privileges, sudo_cached=cached)

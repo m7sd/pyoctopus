@@ -72,6 +72,7 @@ def build_context(settings: Settings, runner: Runner | None = None, which=shutil
         accounts=AccountReader(runner),
     )
     ctx.attach_account_admin(session_accounts())
+    ctx.attach_service_admin()
     return ctx
 
 
