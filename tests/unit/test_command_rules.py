@@ -1,0 +1,120 @@
+"""Argument rules for the account commands. Nothing here executes a command."""
+
+import pytest
+
+from pyoctopus.core.command_rules import ARGUMENT_RULES
+from pyoctopus.core.errors import CommandNotAllowed
+from pyoctopus.core.runner import DEFAULT_ALLOWED_COMMANDS, CommandRunner
+
+ALLOWED = [
+    ["useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "--", "alice"],
+    ["useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "--comment", "Alice Smith", "--", "alice"],
+    ["usermod", "--comment", "Alice B. Smith", "--", "alice"],
+    ["usermod", "--comment", "", "--", "alice"],
+    ["usermod", "--shell", "/usr/sbin/nologin", "--", "alice"],
+    ["usermod", "--lock", "--", "alice"],
+    ["usermod", "--unlock", "--", "alice"],
+    ["usermod", "--expiredate", "1", "--", "alice"],
+    ["usermod", "--expiredate", "", "--", "alice"],
+    ["usermod", "--append", "--groups", "developers", "--", "alice"],
+    ["usermod", "--append", "--groups", "sudo", "--", "alice"],
+    ["userdel", "--", "alice"],
+    ["userdel", "--remove", "--", "alice"],
+    ["gpasswd", "--delete", "alice", "developers"],
+    ["passwd", "--status", "--all"],
+    ["chage", "--list", "--", "alice"],
+]
+
+REFUSED = [
+    # userdel: only "-- USER" or "--remove -- USER"; never forced, never the short -r
+    ["userdel", "-r", "alice"], ["userdel", "-r", "--", "alice"], ["userdel", "-f", "--", "alice"],
+    ["userdel", "--remove", "alice"], ["userdel", "--remove", "--force", "--", "alice"],
+    ["userdel", "--force", "--remove", "--", "alice"], ["userdel", "--remove", "--", "root"],
+    ["usermod", "--lock", "--expiredate", "1", "--", "alice"],          # Stage 4.1 shape, retired in 4.4
+    ["usermod", "--expiredate", "0", "--", "alice"], ["usermod", "--expiredate", "-1", "--", "alice"],
+    ["userdel", "alice"], ["userdel", "--", "alice", "bob"], ["userdel", "--", "root"],
+    # usermod: -G without --append would replace all groups; one group only; no other options
+    ["usermod", "--groups", "developers", "--", "alice"], ["usermod", "-G", "developers", "alice"],
+    ["usermod", "--append", "--groups", "developers,audio", "--", "alice"],
+    ["usermod", "--append", "--groups", "shadow", "--", "alice"],
+    ["usermod", "--append", "--groups", "root", "--", "alice"],
+    ["usermod", "--append", "--groups", "disk", "--", "alice"],
+    ["usermod", "--append", "--groups", "kmem", "--", "alice"],
+    ["usermod", "--lock", "alice"], ["usermod", "--lock", "--", "root"],
+    ["usermod", "--expiredate", "2099-01-01", "--", "alice"],
+    ["usermod", "--unlock", "--expiredate", "", "--", "alice"],
+    ["usermod", "--login", "bob", "--", "alice"], ["usermod", "--uid", "0", "--", "alice"],
+    ["usermod", "--home", "/root", "--", "alice"], ["usermod", "--password", "x", "--", "alice"],
+    ["usermod", "--comment", "a:b", "--", "alice"], ["usermod", "--comment", "a,b", "--", "alice"],
+    ["usermod", "--comment", "bad\x1b]0;x\x07", "--", "alice"], ["usermod", "--comment", "x" * 65, "--", "alice"],
+    ["usermod", "--shell", "bash", "--", "alice"], ["usermod", "--shell", "/bin/../tmp/sh", "--", "alice"],
+    ["usermod", "--shell", "/bin/sh x", "--", "alice"],
+    ["usermod", "--comment", "x", "--", "-oalice"], ["usermod", "--comment", "x", "--", "../alice"],
+    ["usermod"], ["usermod", "--", "alice"],
+    # useradd: fixed order and options
+    ["useradd", "alice"], ["useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "alice"],
+    ["useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "--uid", "0", "--", "alice"],
+    ["useradd", "--user-group", "--create-home", "--shell", "/bin/bash", "--", "alice"],
+    ["useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "--comment", "--", "alice"],
+    ["useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "--", "Alice"],
+    # gpasswd: delete only
+    ["gpasswd", "--add", "alice", "developers"], ["gpasswd", "--delete", "alice", "shadow"],
+    ["gpasswd", "-d", "alice", "developers"], ["gpasswd", "--delete", "alice"],
+    ["gpasswd", "--delete", "root", "developers"],
+    # passwd / chage: read-only shapes only
+    ["passwd"], ["passwd", "alice"], ["passwd", "--lock", "alice"], ["passwd", "--stdin", "alice"],
+    ["passwd", "--status", "alice"], ["chage", "-l", "alice"], ["chage", "--expiredate", "1", "--", "alice"],
+    ["chage", "--list", "--", "a b"],
+]
+
+
+def check(argv):
+    ARGUMENT_RULES[argv[0]](argv[1:])
+
+
+@pytest.mark.parametrize("argv", ALLOWED, ids=lambda a: " ".join(a))
+def test_allowed_shapes(argv):
+    check(argv)
+
+
+@pytest.mark.parametrize("argv", REFUSED, ids=lambda a: " ".join(a)[:60])
+def test_refused_shapes(argv):
+    with pytest.raises(CommandNotAllowed):
+        check(argv)
+
+
+def make_runner(calls):
+    def record(argv, **kwargs):
+        calls.append(argv)
+        raise AssertionError("must not execute")
+    return CommandRunner(euid=1000, which=lambda name, path=None: f"/usr/sbin/{name}", run_process=record)
+
+
+def test_runner_applies_the_rules_before_starting_anything():
+    calls = []
+    runner = make_runner(calls)
+    with pytest.raises(CommandNotAllowed):
+        runner.run(["userdel", "-r", "alice"], privileged=True)
+    assert calls == []
+
+
+def test_runner_builds_sudo_argv_for_an_allowed_shape():
+    runner = CommandRunner(euid=1000)
+    assert runner.build_argv(["usermod", "--lock", "--", "alice"], privileged=True) == \
+        ["sudo", "-n", "--", "usermod", "--lock", "--", "alice"]
+
+
+def test_existing_commands_keep_their_behaviour():
+    runner = CommandRunner(euid=1000)
+    assert runner.build_argv(["kill", "-s", "TERM", "42"], privileged=True)[-4:] == ["kill", "-s", "TERM", "42"]
+    assert runner.build_argv(["ufw", "status"], privileged=True)[-2:] == ["ufw", "status"]
+
+
+def test_custom_runner_configuration_cannot_weaken_the_rules():
+    """Regression (Stage 4.2 review): a permissive replacement rule used to be accepted."""
+    runner = CommandRunner(["userdel", "usermod"], euid=1000)        # custom allowlist
+    with pytest.raises(CommandNotAllowed):
+        runner.build_argv(["userdel", "--force", "--", "carol"], privileged=True)
+    with pytest.raises(TypeError):
+        CommandRunner(["userdel"], argument_rules={"userdel": lambda args: None})
+    assert set(ARGUMENT_RULES) <= DEFAULT_ALLOWED_COMMANDS

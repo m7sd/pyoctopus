@@ -1,0 +1,432 @@
+from __future__ import annotations
+
+import logging
+import os
+import socket
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from pyoctopus.config import Settings
+from pyoctopus.context import AppContext
+from pyoctopus.core.preflight import PreflightCheck
+from pyoctopus.core.privilege import PrivilegeStatus
+from pyoctopus.core.results import CommandResult, Outcome
+from pyoctopus.db.database import Database
+from pyoctopus.db.migrate import migrate
+from pyoctopus.db.repositories import SystemEventRepository
+from pyoctopus.services.accounts import AccountReader
+from pyoctopus.services.alerts import ThresholdAlerter, default_rules
+from pyoctopus.services.audit import AuditService
+from pyoctopus.services.firewall_status import UfwStatusReader
+from pyoctopus.services.monitoring import ProcessTerminator, SystemMonitor
+from pyoctopus.services.service_status import ServiceStatusReader
+from tests.fakes import FakePsutil
+
+
+@dataclass
+class FakeRunner:
+    """Records every call and returns scripted results instead of executing anything."""
+
+    responses: dict[tuple[str, ...], CommandResult] = field(default_factory=dict)
+    calls: list[tuple[tuple[str, ...], bool]] = field(default_factory=list)
+    as_users: list[str | None] = field(default_factory=list)
+    root: bool = False
+    sudo_refresh_ok: bool = True
+
+    @property
+    def is_root(self) -> bool:
+        return self.root
+
+    def script(self, argv: Sequence[str], *, stdout: str = "", stderr: str = "", returncode: int | None = 0,
+               outcome: Outcome = Outcome.SUCCESS) -> None:
+        self.responses[tuple(argv)] = CommandResult(tuple(argv), returncode, stdout, stderr, 1, outcome)
+
+    def run(self, argv: Sequence[str], *, privileged: bool = False, timeout: float | None = None,
+            input_text: str | None = None, as_user: str | None = None) -> CommandResult:
+        key = tuple(argv)
+        self.calls.append((key, privileged))
+        self.as_users.append(as_user)
+        if as_user is not None:
+            privileged = True
+            effective = ("sudo", "-n", "-u", as_user, "--", *key)
+        else:
+            effective = key if (self.root or not privileged) else ("sudo", "-n", "--", *key)
+        scripted = self.responses.get(key)
+        if scripted is None:
+            return CommandResult(effective, 0, "", "", 1, Outcome.SUCCESS, privileged)
+        return CommandResult(effective, scripted.returncode, scripted.stdout, scripted.stderr,
+                             scripted.duration_ms, scripted.outcome, privileged)
+
+    def refresh_sudo_credentials(self) -> bool:
+        return self.sudo_refresh_ok
+
+
+ACCOUNT_COMMANDS = frozenset({"useradd", "usermod", "userdel", "gpasswd", "passwd", "chage", "chpasswd",
+                              "adduser", "deluser", "groupadd", "groupdel", "groupmod", "sshd"})
+
+
+@pytest.fixture(autouse=True)
+def block_account_commands(request, monkeypatch):
+    """Automated tests must never change (or even query) real accounts on the development host.
+
+    What this covers: ``subprocess.run`` is replaced for the duration of each non-VM test, so an
+    account command fails the test when it reaches it, run directly or behind sudo. That is the
+    only process-starting call PyOctopus makes: CommandRunner uses it, and
+    tests/unit/test_codebase_rules.py ensures no other source module starts processes.
+
+    What it does not cover: other process APIs (subprocess.Popen, os.exec*, os.posix_spawn …)
+    called directly from test code, and a CommandRunner created before this fixture ran (it keeps
+    the real function). Ordinary tests use FakeRunner, so neither applies to them.
+    VM-only tests (marker 'vm') are exempt; they run on the isolated VM.
+    """
+    if request.node.get_closest_marker("vm"):
+        return
+    import pyoctopus.core.runner as runner_module
+    real_run = runner_module.subprocess.run
+
+    from pyoctopus.core.command_rules import HELPER_SOURCE
+
+    def guarded_run(argv, *args, **kwargs):
+        if any(str(part).rsplit("/", 1)[-1] in ACCOUNT_COMMANDS for part in argv):
+            raise AssertionError(f"Test tried to execute an account command on the host: {argv!r}")
+        if HELPER_SOURCE in argv:
+            raise AssertionError("Test tried to run the authorized_keys helper on the host.")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(runner_module.subprocess, "run", guarded_run)
+
+
+@pytest.fixture(autouse=True)
+def block_real_ssh_directory(request, monkeypatch):
+    """The key helper may only touch fake homes in tests: its own-home lookup fails outside VM tests."""
+    if request.node.get_closest_marker("vm"):
+        return
+    from pyoctopus.core import ssh_key_helper
+
+    def refuse():
+        raise AssertionError("Test tried to use the real home directory (~/.ssh) of the account running pytest.")
+    monkeypatch.setattr(ssh_key_helper, "own_home", refuse)
+
+
+@pytest.fixture(autouse=True)
+def reset_pyoctopus_logger():
+    """setup_logging() reconfigures the 'pyoctopus' logger; undo it so tests stay independent."""
+    yield
+    root = logging.getLogger("pyoctopus")
+    for handler in root.handlers:
+        handler.close()
+    root.handlers.clear()
+    root.propagate = True
+    root.setLevel(logging.NOTSET)
+
+
+@pytest.fixture
+def fake_runner() -> FakeRunner:
+    return FakeRunner()
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Database:
+    database = Database(tmp_path / "test.db")
+    migrate(database)
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def audit(db: Database) -> AuditService:
+    return AuditService(db, actor="tester")
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path / "data",
+        state_dir=tmp_path / "state",
+        db_path=tmp_path / "data" / "pyoctopus.db",
+        log_path=tmp_path / "state" / "pyoctopus.log",
+        reports_dir=tmp_path / "data" / "reports",
+        refresh_interval=0.1,
+    )
+
+
+@pytest.fixture
+def fake_ps() -> FakePsutil:
+    return FakePsutil()
+
+
+@pytest.fixture
+def ufw_conf(tmp_path: Path) -> Path:
+    path = tmp_path / "ufw.conf"
+    path.write_text("# test copy of /etc/ufw/ufw.conf\nENABLED=yes\nLOGLEVEL=low\n")
+    return path
+
+
+# Fake local accounts. "tester" is the account running PyOctopus in app_context.
+FAKE_PASSWD = """\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+sshd:x:110:65534::/run/sshd:/usr/sbin/nologin
+tester:x:1000:1000:Test Admin,,,:/home/tester:/bin/bash
+alice:x:1001:1001:Alice Smith:/home/alice:/bin/bash
+bob:x:1002:1002::/home/bob:/bin/sh
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+"""
+FAKE_GROUP = """\
+root:x:0:
+adm:x:4:syslog,tester
+sudo:x:27:tester,alice
+shadow:x:42:
+tester:x:1000:
+alice:x:1001:
+bob:x:1002:
+developers:x:1010:alice,bob
+docker:x:1011:bob
+nogroup:x:65534:
+"""
+
+
+@pytest.fixture
+def account_files(tmp_path: Path) -> dict[str, Path]:
+    files = {}
+    for name, text in (("passwd", FAKE_PASSWD), ("group", FAKE_GROUP),
+                       ("login.defs", "UID_MIN 1000\nUID_MAX 60000\n"), ("shells", "/bin/sh\n/bin/bash\n"),
+                       ("useradd", "# useradd defaults\nHOME=/home\n")):
+        files[name] = tmp_path / f"fake-{name}"
+        files[name].write_text(text)
+    return files
+
+
+@pytest.fixture
+def account_reader(fake_runner: FakeRunner, account_files: dict[str, Path]) -> AccountReader:
+    return AccountReader(fake_runner, passwd_path=account_files["passwd"], group_path=account_files["group"],
+                         login_defs_path=account_files["login.defs"], shells_path=account_files["shells"],
+                         useradd_defaults_path=account_files["useradd"])
+
+
+@pytest.fixture
+def useradd_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_path: Path) -> dict:
+    """Make FakeRunner's 'useradd' change the fake account files the way the real tool would.
+
+    state["mode"]: "ok" (user, group, home), "no_home" (succeeds but creates no home),
+    "partial" (user and home, then fails updating the group file), "timeout" (user only, times out),
+    "clean_fail" (exit 9, nothing created). Nothing touches the host: files live under tmp_path.
+    """
+    state = {"mode": "ok", "calls": 0}
+    real_run = fake_runner.run
+
+    def run(argv, *, privileged=False, timeout=None, input_text=None, as_user=None):
+        if not argv or argv[0] != "useradd":
+            return real_run(argv, privileged=privileged, timeout=timeout, input_text=input_text,
+                            as_user=as_user)
+        state["calls"] += 1
+        fake_runner.calls.append((tuple(argv), privileged))
+        name, shell, mode = argv[-1], argv[argv.index("--shell") + 1], state["mode"]
+        uid = 3000 + state["calls"]
+        comment = argv[argv.index("--comment") + 1] if "--comment" in argv else ""
+        if mode in ("ok", "no_home", "partial", "timeout"):
+            with account_files["passwd"].open("a") as f:
+                f.write(f"{name}:x:{uid}:{uid}:{comment}:/home/{name}:{shell}\n")
+        if mode in ("ok", "no_home"):
+            with account_files["group"].open("a") as f:
+                f.write(f"{name}:x:{uid}:\n")
+        if mode in ("ok", "partial"):
+            (tmp_path / "fake-root" / "home" / name).mkdir(parents=True)
+        effective = ("sudo", "-n", "--", *argv)
+        results = {
+            "ok": (0, "", Outcome.SUCCESS), "no_home": (0, "", Outcome.SUCCESS),
+            "partial": (10, "useradd: cannot update group file", Outcome.FAILURE),
+            "timeout": (None, "Command timed out after 60 seconds", Outcome.TIMEOUT),
+            "clean_fail": (9, f"useradd: user '{name}' already exists", Outcome.FAILURE),
+        }
+        code, err, outcome = results[mode]
+        return CommandResult(effective, code, "", err, 5, outcome, privileged)
+
+    fake_runner.run = run
+    return state
+
+
+@pytest.fixture
+def account_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_path: Path) -> dict:
+    """A stateful stand-in for passwd -S, chage -l, usermod, userdel and gpasswd on the FAKE account files.
+
+    state["password"][name] is "P"/"L"/"NP" (default "P"); state["expires"][name] is a date string such
+    as "Jan 02, 1970" (default never). state["fail"][command] = (returncode, stderr, Outcome) makes that
+    command fail without changing anything. Homes live under tmp_path/fake-root.
+    """
+    state = {"password": {}, "expires": {}, "fail": {}, "calls": []}
+    real_run = fake_runner.run
+    root = tmp_path / "fake-root"
+
+    def users():
+        return [line.split(":")[0] for line in account_files["passwd"].read_text().splitlines() if line]
+
+    def remove_lines(path, name):
+        path.write_text("".join(line + "\n" for line in path.read_text().splitlines()
+                                if line and line.split(":")[0] != name))
+
+    def set_member(group, user, member):
+        lines = []
+        for line in account_files["group"].read_text().splitlines():
+            fields = line.split(":")
+            if len(fields) == 4 and fields[0] == group:
+                members = [m for m in fields[3].split(",") if m and m != user] + ([user] if member else [])
+                line = ":".join(fields[:3] + [",".join(members)])
+            lines.append(line)
+        account_files["group"].write_text("\n".join(lines) + "\n")
+
+    def result(argv, privileged, code=0, out="", err="", outcome=Outcome.SUCCESS):
+        effective = ("sudo", "-n", "--", *argv) if privileged else tuple(argv)
+        return CommandResult(effective, code, out, err, 3, outcome, privileged)
+
+    def run(argv, *, privileged=False, timeout=None, input_text=None, as_user=None):
+        argv = list(argv)
+        command = argv[0] if argv else ""
+        if command not in ("passwd", "chage", "usermod", "userdel", "gpasswd"):
+            return real_run(argv, privileged=privileged, timeout=timeout, input_text=input_text,
+                            as_user=as_user)
+        fake_runner.calls.append((tuple(argv), privileged))
+        if command == "passwd":
+            out = "".join(f"{n} {state['password'].get(n, 'P')} 01/01/2026 0 99999 7 -1\n" for n in users())
+            return result(argv, privileged, out=out)
+        if command == "chage":
+            name = argv[-1]
+            if name not in users():
+                return result(argv, privileged, 1, err=f"chage: user '{name}' does not exist",
+                              outcome=Outcome.FAILURE)
+            return result(argv, privileged, out=f"Account expires\t: {state['expires'].get(name, 'never')}\n")
+        state["calls"].append(tuple(argv))
+        if command in state["fail"]:
+            code, err, outcome = state["fail"][command]
+            return result(argv, privileged, code, err=err, outcome=outcome)
+        if command == "gpasswd":                                     # gpasswd --delete USER GROUP
+            set_member(argv[3], argv[2], False)
+            return result(argv, privileged)
+        name = argv[-1]
+        if command == "usermod":
+            if argv[1:3] == ["--append", "--groups"]:
+                set_member(argv[3], name, True)
+            elif argv[1] == "--lock":
+                state["password"][name] = "L"
+            elif argv[1] == "--unlock":
+                state["password"][name] = "P"
+            elif argv[1:3] == ["--expiredate", "1"]:
+                state["expires"][name] = "Jan 02, 1970"
+            elif argv[1:3] == ["--expiredate", ""]:
+                state["expires"].pop(name, None)
+            return result(argv, privileged)
+        remove_lines(account_files["passwd"], name)                 # userdel
+        remove_lines(account_files["group"], name)
+        if argv[1] == "--remove":
+            import shutil
+            shutil.rmtree(root / "home" / name, ignore_errors=True)
+        return result(argv, privileged)
+
+    fake_runner.run = run
+    (root / "home" / "bob").mkdir(parents=True, exist_ok=True)     # bob has a real (fake) home
+    return state
+
+
+# Real public keys (generated for these tests; the private halves were discarded) and their
+# fingerprints as printed by OpenSSH's ssh-keygen -l.
+ED25519_KEY = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGhWXvnzfYwPgF2Djsl+vrzV/Hm6JcAzKxRoPlDrhcbP "
+               "pyoctopus-test")
+ED25519_FP = "SHA256:ivYpBwZL9DHc90CyENCxhwoUpX4RJS156WDMP+Sbw6U"
+ECDSA_KEY = ("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBBsd5tB0aBqnpzIKqiUSvz"
+             "T9Qz/rsP6ZWqV83dPzZ7IDtIhdPhHSeGyYV+MovTwXmgtDHuhpJZ3BwvY1oLSwm+0= ec-test")
+ECDSA_FP = "SHA256:OwQiZDGXIv1n8eus9hwXtDlXVuVXANYO27KbHj9EHXg"
+
+
+@pytest.fixture
+def ssh_sim(fake_runner: FakeRunner, tmp_path: Path) -> dict:
+    """Run the REAL authorized_keys helper in-process against fake homes under tmp_path/fake-root/home.
+
+    Calls arriving as 'python3 -I -S -c <helper> OP …' with as_user=USER run helper.run() with the home
+    tmp_path/fake-root/home/USER (created 0755). 'sshd -T' answers with state["sshd"] (default: the
+    standard AuthorizedKeysFile; None means sshd is not installed, "fail" that it exits with an error).
+    Nothing touches the real ~/.ssh.
+    """
+    import json
+
+    from pyoctopus.core import ssh_key_helper
+    from pyoctopus.core.command_rules import HELPER_SOURCE
+    state = {"sshd": "authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\n", "helper_calls": [],
+             "fail": None}
+    root = tmp_path / "fake-root" / "home"
+    real_run = fake_runner.run
+
+    def home(user):
+        path = root / user
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0o755)
+        return path
+
+    def run(argv, *, privileged=False, timeout=None, input_text=None, as_user=None):
+        argv = list(argv)
+        if argv and argv[0] == "sshd":
+            fake_runner.calls.append((tuple(argv), privileged))
+            if state["sshd"] is None:
+                return CommandResult(tuple(argv), None, "", "Command not found: sshd", 0, Outcome.ERROR, privileged)
+            if state["sshd"] == "fail":
+                return CommandResult(("sudo", "-n", "--", *argv), 255, "", "sshd: no hostkeys available", 2,
+                                     Outcome.FAILURE, privileged)
+            return CommandResult(("sudo", "-n", "--", *argv), 0, state["sshd"], "", 2, Outcome.SUCCESS, privileged)
+        if argv[:4] != ["python3", "-I", "-S", "-c"]:
+            return real_run(argv, privileged=privileged, timeout=timeout, input_text=input_text, as_user=as_user)
+        assert argv[4] == HELPER_SOURCE and as_user, "the helper must run with its exact source, as a user"
+        fake_runner.calls.append((("python3", "<helper>", *argv[5:]), True))
+        state["helper_calls"].append((as_user, argv[5], input_text))
+        effective = ("sudo", "-n", "-u", as_user, "--", "python3", "<helper>", *argv[5:])
+        if state["fail"]:
+            code, err, outcome = state["fail"]
+            return CommandResult(effective, code, "", err, 3, outcome, True)
+        status, result = ssh_key_helper.run(argv[5], argv[6:], input_text or "", home=str(home(as_user)))
+        return CommandResult(effective, status, json.dumps(result), "", 3,
+                             Outcome.SUCCESS if status == 0 else Outcome.FAILURE, True)
+
+    fake_runner.run = run
+    state["home"] = home
+    return state
+
+
+NSS_ONLY_ACCOUNTS = {"ldapuser"}      # pretend these exist in another NSS source (LDAP …)
+
+
+@pytest.fixture
+def app_context(settings: Settings, db: Database, audit: AuditService, fake_runner: FakeRunner,
+                fake_ps: FakePsutil, ufw_conf: Path, account_reader: AccountReader, tmp_path: Path) -> AppContext:
+    privileges = PrivilegeStatus(user="tester", hostname="testhost", is_root=False,
+                                 groups=frozenset({"sudo", "adm"}), sudo_cached=False)
+    checks = [PreflightCheck("os", "ok", "Ubuntu 24.04 LTS")]
+    system_events = SystemEventRepository(db)
+    ctx = AppContext(
+        settings, db, fake_runner, audit, system_events, privileges, checks,
+        monitor=SystemMonitor(fake_runner, ps=fake_ps),
+        firewall=UfwStatusReader(fake_runner, conf_path=ufw_conf),
+        terminator=ProcessTerminator(fake_runner, audit, ps=fake_ps, own_pid=999, own_uid=1000,
+                                     sleep=lambda s: None),
+        alerter=ThresholdAlerter(system_events, default_rules(settings.thresholds)),
+        services=ServiceStatusReader(fake_runner),
+        accounts=account_reader,
+    )
+    # Fakes for the two host lookups: NSS, and whether a home directory exists (under tmp_path).
+    ctx.attach_account_admin(frozenset({"tester"}), nss_exists=lambda name: name in NSS_ONLY_ACCOUNTS,
+                             path_exists=lambda path: (tmp_path / "fake-root" / path.lstrip("/")).exists())
+    return ctx
+
+
+def _on_approved_vm() -> bool:
+    allowed = {h.strip() for h in os.environ.get("PYOCTOPUS_VM_HOSTNAMES", "").split(",") if h.strip()}
+    return os.environ.get("PYOCTOPUS_VM_TESTS") == "1" and socket.gethostname() in allowed
+
+
+def pytest_collection_modifyitems(config, items):
+    if _on_approved_vm():
+        return
+    skip = pytest.mark.skip(reason="VM-only test: set PYOCTOPUS_VM_TESTS=1 and PYOCTOPUS_VM_HOSTNAMES=<vm hostname>")
+    for item in items:
+        if "vm" in item.keywords:
+            item.add_marker(skip)

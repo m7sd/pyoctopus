@@ -1,0 +1,369 @@
+# PyOctopus design decisions
+
+This file records each significant decision, the alternatives considered, and where an idea came from. It is written to support the FYP report and viva.
+
+The reference project is ServAnvil (https://github.com/amj-n/ServAnvil, MIT License, Go). Its source was studied in Stage 1. **No ServAnvil code has been copied.** Where a ServAnvil idea was adopted, it was re-implemented independently in Python, and it is marked "(idea from ServAnvil)" below.
+
+## Approved Stage 1 decisions
+
+| ID | Decision | Reason |
+|---|---|---|
+| D1 | New package `pyoctopus/`; the earlier curses prototype (`../Pyoctopus/`) is left untouched and logic is ported piece by piece | The approved stack is Textual; moving from curses to Textual changes every UI file anyway |
+| D2 | UFW is the only firewall backend | UFW is the native frontend on Ubuntu/Debian, the target operating systems |
+| D3 | The prototype's network module and offensive-tool installer are excluded | Not one of the seven approved modules |
+| D4 | The app runs unprivileged; privileged commands use `sudo -n`, and the user authenticates with `sudo -v` while the TUI is suspended | Least privilege. A sudo password prompt inside a full-screen TUI corrupts the display |
+| D5 | Repository at `FYP Pyoctopus/pyoctopus/` | Next to the prototype |
+| D6 | Cancelled confirmations are audited with outcome `cancelled` | Gives evidence of what administrators declined, useful for usability evaluation |
+| D7 | Python 3.11+ | Debian 12 ships 3.11; `StrEnum` needs 3.11 |
+
+## Architecture
+
+The code is layered as **UI → services → core/db**, and dependencies only point downward.
+
+- The UI never runs commands or SQL directly.
+- Services receive the runner and the audit service through their constructors (dependency injection), so tests can pass a `FakeRunner` and a temporary database.
+- ServAnvil mixes prompting, command execution and printing inside the same functions. Separating them is what makes PyOctopus unit-testable.
+
+## Command execution (`core/runner.py`)
+
+`core/runner.py` is the only module that imports `subprocess`; `tests/unit/test_codebase_rules.py` enforces this. The runner has these properties:
+
+- **Argument lists, never `shell=True`.** User input is never parsed by a shell. This test is also enforced statically.
+- **An allowlist of bare executable names**, resolved against `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. A planted binary earlier in the user's PATH cannot be picked up.
+- **Environment reduced to `PATH`, `LC_ALL=C` and `LANG=C`.** Parsed output does not change with the user's language.
+- **A timeout on every call**, with stdin closed, so a command that unexpectedly prompts fails instead of hanging the UI.
+- **Privilege only through `sudo -n --`.** `-n` makes sudo fail instead of prompting, and `--` stops sudo from treating later arguments as its own options.
+- **Runtime failures are returned as `CommandResult` objects, not raised.** This covers a missing binary, a non-zero exit, a timeout and a sudo refusal. The caller can then audit the real outcome.
+
+ServAnvil, by contrast, calls `exec.Command` separately in each package, with no timeouts, and expects to be run as root. The ServAnvil idea kept here is passing arguments as a list rather than a string.
+
+**Finding during Stage 2.** Ubuntu 25.10+ ships `sudo-rs`, whose refusal message is "interactive authentication is required". Classic sudo says "a password is required". The development host runs sudo-rs 0.2.13, so both messages are recognised and both have tests.
+
+## Validation (`core/validators.py`)
+
+All user input is validated before it reaches a command.
+
+- **Usernames and groups** follow the Debian `adduser` default `NAME_REGEX`: lowercase, starting with a letter or `_`, at most 32 characters. This also blocks option injection such as `-o` and path tricks such as `../`. Two ServAnvil ideas are kept: rejecting a leading `-` or `.`, and rejecting all-digit names.
+- **Ports accept ASCII digits only.** A test found that Python's `str.isdigit()` and `int()` also accept full-width digits such as `２２`.
+- **IP addresses and networks** are parsed with the standard `ipaddress` module and normalised.
+
+## Database (`db/`)
+
+The schema has six tables: `audit_logs`, `firewall_actions`, `user_activity`, `security_events`, `system_events` and `reports`.
+
+- **`audit_logs` is the single record of who did what and the real outcome.** The domain tables link to it through `audit_id` instead of repeating the actor, time and outcome.
+- **Allowed values are enforced by the database itself.** `CHECK` constraints cover outcomes, modules, severities and the port range.
+- **Re-scanning the same log does not create duplicates.** `security_events.fingerprint` is `UNIQUE`.
+- **Timestamps** are UTC ISO-8601 text.
+- **Migrations** are numbered `.sql` files tracked with `PRAGMA user_version`. Each migration runs in one transaction, so a failed migration leaves the database unchanged. A database newer than the code is refused.
+- **Files are private.** The database file is mode 0600 and its directory 0700. WAL mode is on, so the UI thread and worker threads can read while a write is in progress.
+- **Limitation: the audit trail is not tamper-proof.** The database is owned by the user, so it is at best tamper-evident. The system's own sudo log (`/var/log/auth.log` or the journal) is an independent record of every privileged command.
+
+ServAnvil, by contrast, writes a JSON-lines file only in its users/groups package. It records successes only, and its delete-user path writes no record at all.
+
+## Audit (`services/audit.py`)
+
+`AuditService.record()` is a context manager:
+
+1. It writes a `pending` row before the command runs.
+2. It updates that row with the real outcome, return code and error text afterwards.
+3. If the code raises an exception, the row is closed as `error`.
+4. If the process is killed, the `pending` row remains as evidence that the action was attempted.
+
+The recorded command is the effective one, including the `sudo -n --` prefix. Passwords are never passed in argv, so they never reach the audit trail.
+
+Each start-up records one audited privileged action, `session.sudo_check`.
+
+## UI (`app.py`, `ui/`)
+
+- **Banner** showing host, invoking user and privilege state (idea from ServAnvil's session banner).
+- **Confirmation dialog** for destructive actions. It shows the exact command and focuses Cancel by default (idea from ServAnvil's yes/no confirmations, extended to show the command).
+- **Untrusted text is rendered with markup disabled.** Usernames, log lines and command output therefore cannot inject Rich/Textual markup.
+- **Handlers are wrapped with `@guarded`.** Expected errors become notifications. Unexpected ones show a dialog and are written to the diagnostic log instead of crashing the terminal.
+
+## Stage 2.1 fixes (found by the pre-Stage 3 review)
+
+- **Output decoding.** The runner decodes output as UTF-8 with `errors="replace"`. Log lines, process names and attacker-chosen SSH usernames can contain bytes that are not valid UTF-8; these become U+FFFD instead of crashing the runner.
+- **NUL bytes.** An argument containing a NUL byte is rejected with `CommandNotAllowed` before any process starts. This is the same controlled error as an allowlist violation, and it is audited as `error` when raised inside an audit block.
+- **Crash exit code.** Textual catches every uncaught exception itself: in handlers, timers and workers. It renders the exception and exits with `return_code = 1`, so a `try/except` around `app.run()` never sees it.
+  - `PyOctopusApp._handle_exception` logs the traceback, then defers to Textual.
+  - `cli.main` checks the public `return_code` and records an `app_crash` system event.
+  - The hook is private Textual API. That risk is accepted because Textual is pinned to 8.2.x and `tests/ui/test_crash_handling.py` fails if the hook stops being called.
+- **Log permissions.** `PrivateRotatingFileHandler` opens every log file with mode 0600, including the new file created at each rotation. Older files with looser permissions are tightened at start-up.
+- **sudo preflight.** A user can hold sudo rights through a sudoers rule without being in the `sudo` group, and `/etc/sudoers` can't be read without root. So:
+  - when sudo is already authenticated, preflight reports "ok";
+  - otherwise it reports access as unconfirmed (a warning) rather than claiming actions will fail.
+
+## Stage 3: Dashboard and System Monitoring
+
+- **psutil is confined to `services/monitoring.py`.** A rule test enforces this. Every reading is either a real value or `None` with an explanation in `error` or `notes`. Two cases are deliberately not shown as 0:
+  - **First CPU sample:** psutil's first `cpu_percent(interval=None)` call returns a meaningless 0.0, so the monitor primes the counter when it is created.
+  - **First per-process sample:** per-process CPU is shown as `n/a` until a second sample exists.
+- **Refresh model.**
+  - Each live view runs one thread worker per tick and skips a tick while the previous collection is still running, so threads never pile up.
+  - Only the visible module refreshes, and in System Monitoring only the visible tab is collected.
+  - Timers pause when the view is hidden. Collection errors appear in the view's status line instead of closing the app.
+- **Markup safety.** Textual's `DataTable` parses plain `str` cells as markup, which was verified in the Textual 8.2.8 source. All system-provided values (process names, users, addresses, audit targets) are therefore passed as `rich.text.Text`. Tests show that text like `[/][bold red]` is displayed literally and does not crash the UI.
+- **Sessions.** `psutil.users()` reads utmp. Ubuntu 26.04 (the development host) has no `/run/utmp`, so the list is empty there. The monitor falls back to `loginctl list-sessions --json=short`, and to the plain-text listing on older systemd. It ignores the `manager`/`background` session classes that systemd 256+ adds, because they are not logins.
+- **Disks.** Pseudo-filesystems (tmpfs, overlay, squashfs …), Snap mounts and loop devices are hidden. Bind mounts are shown once, at their shortest mountpoint.
+- **UFW status is read-only and has two parts.**
+  - *Configured* comes from `ENABLED=` in the world-readable `/etc/ufw/ufw.conf`; it says whether UFW starts at boot.
+  - *Live* is `ufw status`, which needs root. It is queried only when sudo credentials are already cached, at most every 30 s.
+  - Live reads are deliberately **not** written to the audit trail: they change nothing, and auditing a poll would flood it. This narrows the Stage 1 plan's note about recording privileged reads. sudo itself still logs each call in the system auth log.
+- **Process termination.** Inspired by ServAnvil's `confirmSelfModification`, but ServAnvil has no process management; this is an independent design.
+  - Refuses PID 1, PyOctopus itself, kernel threads and a PID whose start time has changed (PID reuse).
+  - Warns when the target is an ancestor of PyOctopus, such as your shell.
+  - Your own processes receive SIGTERM through psutil. Other users' processes are signalled with the fixed template `kill -s TERM <validated pid>` through `sudo -n`, and the confirmation dialog shows that exact command.
+  - Success is recorded only after the same PID and start time are confirmed gone (or a zombie) within 3 s. Otherwise the outcome is `failure`, `timeout` or `error`, with the observed state described.
+  - If the audit update fails after the signal was sent, the user is told that the signal was sent and that the audit entry may still say `pending`.
+- **Alerts.** Alerts use hysteresis:
+  - A warning is recorded once, when a value crosses its threshold. CPU must stay high for 3 consecutive samples.
+  - Recovery is recorded once, when the value falls 5 points below the threshold.
+  - Limitation: alerts are evaluated only while the Dashboard or System Monitoring is visible, and alert state resets when PyOctopus restarts.
+- **Allowlist.** It grew to `true, systemctl, loginctl, ufw, kill`, and a test pins that exact set. The allowlist is still per executable, so the safety of `ufw` and `kill` relies on the services using fixed argument templates.
+
+## Stage 3 review (pre-Stage 4)
+
+Each defect below was reproduced before it was fixed, and each has regression tests.
+
+1. **Terminal escape injection (high).**
+   - **Problem:** Rich and Textual write control characters to the terminal unchanged, and any local user chooses their own process names. A process named `evil\x1b]0;PWNED\x07` changed the administrator's terminal title on a real pseudo-terminal. A right-to-left override (U+202E) could also make a name such as `gpj\u202eexe.txt` display misleadingly.
+   - **Fix:** `core/sanitize.py` replaces C0/C1 controls, DEL and bidirectional overrides with visible escapes (`\x1b`, `\u202e`). It is applied to every display path: table cells and tiles (`fmt.plain`), dialogs, notifications (`PyOctopusApp.notify`), the banner and the diagnostic log (`SafeFormatter`).
+   - **Dialog spoofing:** the confirmation dialog escapes newlines in process names, so a name cannot add a fake "Command:" line.
+   - **ServAnvil comparison:** ServAnvil's `sanitizeLogCell` strips control characters from log cells. PyOctopus escapes them visibly instead, so the administrator can see that a name was crafted.
+2. **Fake 0.0 readings.** psutil returns 0.0 when CPU usage is sampled twice within milliseconds; this was reproduced for both system and per-process CPU. Switching tabs right after a refresh caused such reads. CPU, processes and network now keep a minimum sampling interval of 1 s and return the previous real sample inside it.
+3. **Hidden views redrawn.** A refresh that finished after the view was hidden still redrew it. Such results are now discarded, but their alert notifications are still shown, and the alert was already stored.
+4. **Stale CPU-alert streak.** The CPU alert's "3 consecutive samples" streak survived while the screen was hidden, so samples minutes apart could count as sustained load. The streak now restarts after a gap of more than 10 s.
+5. **Hardening (not a defect).** Terminating a process owned by a system account (UID below 1000, or `nobody`) shows a warning, because stopping services such as sshd can cut remote access.
+
+Verified without changes:
+- **Shutdown during a refresh is safe.** `asyncio.run` waits for the thread executor, so a running collection finishes before `cli.main` closes the database. Quitting can therefore be delayed by up to the command timeouts (5 s for loginctl, 10 s for ufw).
+- **Every runner call uses a fixed argument list.** The only value derived from user selection is the PID in `kill -s TERM <pid>`, and that PID is validated as ASCII digits and re-formatted from an integer.
+
+### Limitations of visibility-dependent monitoring
+
+- **Alerts depend on what is on screen.** Alerts are evaluated only while the Dashboard or System Monitoring is visible, and only for the metrics on that screen:
+  - Dashboard: CPU, memory and the root disk.
+  - Monitoring: the active tab only.
+- **Missed and late events.** A threshold crossed while you are on another module is not recorded. Recovery is recorded only the next time the metric is sampled.
+- **No persistence.** Alert state is held in memory: after a restart, a metric that is still high raises a new alert.
+- **Not continuous monitoring.** PyOctopus is an interactive tool, not a monitoring daemon. Continuous monitoring would need a background service, which is outside the approved scope; it is listed as future work.
+
+## Stage 3.3: requirements compliance corrections (pre-Stage 4)
+
+An audit against the Stage 1–3 requirements found two Dashboard items missing: a running-services overview and an overall system-health indicator. Both were added; nothing else changed in behaviour.
+
+- **Running services (`services/service_status.py`).**
+  - One fixed, unprivileged, read-only command through the central runner: `systemctl list-units --type=service --state=running,failed --no-legend --no-pager --plain`. `systemctl` was already on the allowlist, so the allowlist is unchanged.
+  - It is cached for 10 s, so the 2 s dashboard refresh does not start a process every time.
+  - Older systemd prints "●" before failed units; the parser accepts both forms.
+  - A missing `systemctl`, a host without systemd, a timeout and any other failure each give an explanation instead of a count. "0 running" is shown only when the command succeeded.
+  - Unit names are shown through `fmt.sanitize`, like every other host-provided string.
+  - This is an overview only. Starting, stopping and inspecting services belongs to the Service Management module.
+- **System health (`services/health.py`).**
+  - A pure function over readings the Dashboard already takes: CPU, memory, `/`, failed services and the UFW state.
+  - **Warning:** CPU, memory or `/` at the threshold-alert level (90 % by default), a failed service, or UFW inactive / disabled at boot. Resource checks apply to the current sample; unlike alerts, no sustained period is required.
+  - **Critical:** memory or `/` at 95 % or more (`Thresholds.memory_percent_critical` / `disk_percent_critical`), i.e. close to exhaustion. CPU alone is never critical: a busy CPU slows the host, while a full disk or exhausted memory breaks services.
+  - **Healthy:** no warning or critical check, and CPU, memory and `/` were all read.
+  - **Unknown:** CPU, memory or `/` could not be read (and nothing is wrong elsewhere). These three are essential, so their absence never produces "Healthy". Services and firewall may be legitimately unavailable (no systemd in a container, no UFW); they are listed as "not checked" without blocking "Healthy".
+  - The issues are listed critical first, then warnings.
+  - *Stage 3.3 verification fix:* the first version had no critical level and reported "Healthy" when CPU, memory or disk were unavailable but the other checks passed.
+  - No new state is stored and nothing is audited: the line only summarises what is on screen.
+- **Active users.** The Sessions tile was renamed "Active users". It already listed the logged-in users and the session count.
+
+## Stage 4.1: User & Access foundation (no user-visible features yet)
+
+Stage 4 builds module 3 in steps. 4.1 adds only the foundation; no account can be changed from the app yet.
+
+- **Argument rules (`core/command_rules.py`).** The allowlist is per executable, which is not enough for account tools: `userdel -r` deletes the home directory, and `usermod -G` without `-a` replaces every supplementary group. Each account command is therefore allowed only in exact shapes, checked by `CommandRunner.build_argv` before any process starts:
+  - `useradd --create-home --user-group --shell S [--comment C] -- USER`
+  - `usermod` with exactly one of `--comment C`, `--shell S`, `--lock`, `--unlock`, `--lock --expiredate 1` (disable), `--unlock --expiredate ''` (enable), `--append --groups G`, then `-- USER`
+  - `userdel -- USER`: never `-r`/`--remove` or `-f`/`--force`, so home directories are always kept
+  - `gpasswd --delete USER GROUP`
+  - read-only: `passwd --status --all` and `chage --list -- USER`
+  - Names are re-validated in the rules, `root` is refused as a target, and `root`, `shadow`, `disk` and `kmem` are refused as groups, whatever the calling code decided.
+  - A command that needs a rule cannot be allowlisted without one: the runner refuses to start.
+  - The existing commands (`true`, `systemctl`, `loginctl`, `ufw`, `kill`) keep their behaviour.
+  - No general-purpose file command (`cat`, `tee`, `mv`, `chmod` …) is allowed; a rule test pins this.
+- **`AccountReader` (`services/accounts.py`).**
+  - Reads `/etc/passwd`, `/etc/group`, `/etc/login.defs` and `/etc/shells` directly: world-readable, no commands, local accounts only.
+  - Human accounts are `UID_MIN`–`UID_MAX` from `login.defs` (Debian defaults 1000–60000), excluding `nobody`.
+  - Malformed, NIS and duplicate lines are skipped and counted. An unreadable `passwd` or `group` marks the snapshot incomplete, and every change is then refused.
+  - Password state comes from `passwd --status --all` and expiry from `chage --list`, only when sudo is already authenticated. These outputs contain no password hashes; `/etc/shadow` is never read and `getent shadow` is never used.
+- **`ProtectionPolicy` (`services/account_policy.py`).** Pure functions:
+  - Root and system accounts are never changed.
+  - The current session's account cannot be deleted, locked, disabled or lose `sudo`.
+  - Deleting or disabling a logged-in user is refused; if sessions cannot be read, refused.
+  - The last known viable administrator cannot be removed; if that cannot be determined, refused.
+  - Blocked groups are refused, privileged groups (`adm`, `docker`, `lxd` …) get a warning, and `sudo`/`admin` change only through the sudo actions.
+  - The policy is checked when a plan is built and again just before it runs.
+- **Limitation: sudo-group membership is not proof of sudo privileges.** A *viable administrator* is a member of `sudo` or `admin` with a usable password (`P`) and an unexpired account. That matches the default Ubuntu/Debian sudoers rules, but PyOctopus does not read `/etc/sudoers`:
+  - the `%sudo` rule may have been removed or restricted;
+  - `NOPASSWD` rules make a password unnecessary;
+  - `/etc/sudoers.d` can grant rights to users outside these groups.
+  - The safeguard is therefore "last *known* viable administrator". The UI must never describe group membership as effective privileges.
+- **Lock vs disable.** `usermod --lock` only disables the password; SSH key logins still work (the usermod manual says to also set the expiry date to 1 to lock the account). PyOctopus keeps them as two operations: *lock* (password) and *disable* (`--lock --expiredate 1`, which blocks SSH keys too).
+- **Migration 0002.** Extends `user_activity.operation` with `modify`, `disable`, `enable`, `ssh_key_add` and `ssh_key_remove`. SQLite cannot alter a CHECK constraint, so the table is rebuilt (create, copy with ids, drop, rename, re-index) inside the migration's single transaction. A failure at any point, even after the old table was dropped, rolls back to the intact version-1 table; a test proves this.
+- **Plan → confirm → execute (`services/user_admin.py`).**
+  - `AccountPlan` holds the exact command, the warnings and whether typed confirmation is needed.
+  - `AccountAdmin.execute` re-checks the policy, runs the command through the runner and records an audit entry (module `users`) linked to a `user_activity` row. `record_cancelled` audits declined plans.
+  - The plan builders and UI arrive in Stage 4.3 onwards.
+- **Test isolation.**
+  - An automatic fixture in `tests/conftest.py` replaces `subprocess.run` during every non-VM test and fails the test if an account command reaches it, directly or behind `sudo`. That is the only call PyOctopus uses to start processes (a rule test keeps it that way).
+  - It does **not** intercept other process APIs (`subprocess.Popen`, `os.exec*`, `os.posix_spawn`) called directly from test code, nor a runner created before the fixture ran. Ordinary tests use `FakeRunner`, so they never reach a real process at all; the guard is a second line of defence, not the first.
+  - To make the guard possible the runner now looks up `subprocess.run` when it is constructed rather than at import; its behaviour is otherwise unchanged.
+
+### Proposed SSH public-key design (for review before Stage 4.6; not implemented)
+
+General file commands run through sudo are not acceptable here. Root following a symlink planted in a user's home is a classic privilege escalation, and a chain of `tee`/`mv`/`chmod` calls cannot check what it opens. Proposal:
+
+1. **One fixed helper, run as the target user.**
+   - Command: `sudo -n -u <user> -- python3 -I -S -c <HELPER_SOURCE> list|add|remove`.
+   - `HELPER_SOURCE` is a constant in PyOctopus. The `python3` argument rule accepts the call only when that argument is byte-for-byte equal to it, so no other code can run.
+   - The key arrives on stdin, never in argv.
+   - Running as the user (not root) means the kernel limits any mistake to files that user could already change.
+   - Needs one runner extension: `as_user` → `sudo -n -u <validated user> --`.
+2. **Inside the helper, every path step is opened without following symlinks:**
+   - `open(home, O_DIRECTORY|O_NOFOLLOW)`, then `.ssh` and `authorized_keys` relative to that descriptor, with `O_NOFOLLOW`;
+   - `fstat` checks: owner is the user, not group- or world-writable, a regular file / directory;
+   - *add* appends;
+   - *remove* writes a temporary file (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600), `fsync`s it, `os.replace`s it relative to the directory descriptor, and `fsync`s the directory;
+   - existing lines, including ones with options, are preserved byte for byte.
+3. **Key validation in PyOctopus first:**
+   - one line, no options, no `PRIVATE KEY`;
+   - allowed types (DSA is not allowed);
+   - the type inside the key data matches the declared type;
+   - `ssh-keygen -l -f -` fingerprints it. That tool *accepts* option-prefixed lines, so option rejection must happen before it.
+4. **Non-default key paths:**
+   - `sudo -n sshd -T -C user=<user>,host=localhost,addr=127.0.0.1` (read-only; rule: exactly that shape) reports the effective `AuthorizedKeysFile`, including `Match` blocks.
+   - If it is not `.ssh/authorized_keys .ssh/authorized_keys2`, PyOctopus warns that changes may have no effect.
+   - If `sshd` is not installed, it says so.
+5. **Audit:** fingerprint, type and sanitised comment only.
+
+## Stage 4.2: read-only Users and Groups (module 3)
+
+### Stage 4.1 security review
+
+Five checks were made on the Stage 4.1 code before building the UI. Three found real defects, fixed with regression tests (none had reached the app, because nothing called `AccountAdmin` yet):
+
+1. **The command could differ from what the policy checked (high).** `AccountPlan.argv` was a free field, independent of `action`, `username` and `group`, so a plan "unlock carol" could carry `userdel -- admin2`. Now the command is derived from the plan's fields (`AccountPlan.argv` is a property), and inconsistent plans are rejected in `__post_init__`.
+2. **The fresh re-check was not guaranteed (medium).** `AccountAdmin` called whatever `recheck` function it was given. It now evaluates the policy itself (`AccountAdmin.current_decision`): fresh snapshot, admin password/expiry state when the target is an administrator, and logged-in users for delete/disable. Callers cannot replace it.
+3. **Rules could be replaced (medium).** `CommandRunner(argument_rules=…)` refused a missing rule but accepted a permissive replacement. The parameter is gone; the built-in rules always apply, whatever allowlist a runner is given.
+4. **Test isolation was overstated (documentation).** The guard replaces `subprocess.run` only. The wording in `tests/conftest.py` and above now says exactly what it does and does not intercept.
+5. **Migration 0002** was confirmed to keep rows, ids, the foreign key (`ON DELETE CASCADE`) and indexes; the test now also runs `PRAGMA foreign_key_check`.
+
+### The screen (`ui/screens/users.py`)
+
+- **Users tab:** user, UID, type, password state, expiry, primary group, supplementary groups, home, shell. The security-relevant columns come first, so they are visible on an 80-column terminal. Long values are cut with "…" (`fmt.clip`); the details view shows them in full.
+- **Groups tab:** group, GID, members (including users whose primary group it is), and a note: root-equivalent and blocked, sudo by default rule (unverified), privileged, the user's private group, regular or system.
+- **Details (Enter):** every field, plus the account state in words (active, password locked, expired, disabled). For members of `sudo`/`admin` it says that group membership is not proof of effective sudo privileges.
+- **Public data needs no sudo.** It comes from `AccountReader.snapshot()`.
+- **Privileged data is never assumed.**
+  - Password state and expiry are read only when sudo is already authenticated: on first display, on `r`, and when the sudo state changes (e.g. after `a`). The 60 s timer re-reads only the files, because each sudo call is written to the system auth log.
+  - Without sudo the cells say "needs sudo"; a refused read says "unavailable". Neither is ever shown as "usable" or "never".
+  - Expiry is read for human accounts only (one `chage` per account); system accounts show "not read".
+- **Read-only:** the screen has no action that changes anything; a test presses the keys later steps will use and checks that only the two read-only commands ran.
+- **Navigation fix found while testing:** with focus in a table, `]`/`[` used to bounce straight back to the same tab. Textual moved focus from the now-hidden table to a widget in the hidden pane, and `TabbedContent` re-activated that pane. This also affected System Monitoring since Stage 3.2 (its test only pressed `]` from the tab strip). Both views now move focus to the new tab's table.
+
+## Stage 4.3: creating local users
+
+- **Flow.** `c` on the Users tab → form (username, shell from a list, optional comment) → `AccountAdmin.plan_create` in a worker → confirmation dialog with the exact command, home directory, primary group and shell → `AccountAdmin.execute` in a worker. One account change at a time.
+- **Command:** `useradd --create-home --user-group --shell S [--comment C] -- USER`, derived from the plan (`AccountPlan.argv`) and checked again by the runner's argument rule.
+- **Checks, at planning and again inside `execute`:**
+  - **Name.** The POSIX/Debian rule `^[a-z_][a-z0-9_-]*\$?$`, at most 32 characters. One trailing `$` is now accepted (Samba machine accounts), a deliberate change from Stage 2, which rejected it. Reserved system names (`root`, `daemon`, `nobody`, `sshd`, `www-data` …) and names starting `systemd-` or `_` are refused.
+  - **No existing user or group of that name**, in `/etc/passwd`/`/etc/group` *and* any NSS source (`getpwnam`/`getgrnam`, e.g. LDAP).
+  - **The home directory must not already exist.** A leftover from a deleted account would be reused by `useradd`, with the new user not owning the old files.
+  - **Shell:** must be listed in `/etc/shells`. **Comment:** `validate_gecos`.
+  - **sudo must already be authenticated.** Without it, `c` explains how to authenticate (`a`) instead of opening the form; if it expires before execution, nothing runs and the attempt is audited as `denied`.
+- **Home base** comes from `HOME=` in `/etc/default/useradd` (default `/home`), so the confirmation shows the real path.
+- **No retry; results verified.** The command runs once. Afterwards the account files are read again:
+  - on success, missing pieces (user entry, primary group, shell, home) are reported as warnings;
+  - on failure or timeout, anything partly created is listed ("may be partly created … nothing was retried or removed").
+  - The findings are stored in the audit entry's details.
+- **Audit.** Every attempt is a `user.create` entry (module `users`) linked to a `user_activity` `create` row: success, failure, timeout, denied (policy or sudo at execution) and cancelled (at the confirmation). Closing the form records nothing, because nothing was planned. Form validation errors are shown inline and not audited, like the refused PID 1 in process termination.
+- **No password is set.** The confirmation says so: the account cannot log in with a password until an administrator runs `sudo passwd <user>`.
+- **80×24.** The shared confirmation dialog now scrolls its message area; the command and the buttons always stay visible. Before this, a long message pushed the buttons out of view at 24 rows.
+- **Naming.** The plan's field is `login_shell`, not `shell`, so the static rule that bans `shell=` keyword arguments (to catch `shell=True`) keeps working without an exception.
+
+## Stage 4.4: account state and deletion
+
+Two decisions were confirmed with the project owner before implementation:
+
+1. **Deletion keeps the home by default; removal is an opt-in.** `userdel -- USER` keeps the home directory and mail spool. The dialog offers "Also remove the home and mail spool (permanent)" (`userdel --remove -- USER`). Choosing it needs a second typed confirmation: the home path. The argument rule now accepts exactly these two shapes; `-r`, `-f` and `--force` are still refused.
+2. **Disable/enable use the expiry date only.** `usermod --expiredate 1` / `--expiredate ''`. Expiry blocks every login, SSH keys included. The password lock is a separate operation (`--lock` / `--unlock`), so enabling an account never silently unlocks a password that was locked on purpose. The Stage 4.1 shapes (`--lock --expiredate 1`, `--unlock --expiredate ''`) are retired.
+
+- **Plans read the current state first** (`AccountAdmin.account_state`: `passwd --status`, `chage --list`). A change that would do nothing is refused before confirmation: locking a locked password, unlocking one that is not locked, disabling an expired account, enabling an account without an expiry date. The `l` chooser shows these options disabled, with the reason.
+- **Protection:** root, system accounts and the session's own accounts can't be locked, disabled or deleted, nor can the last known viable administrator. Deleting or disabling a logged-in user, or one whose sessions cannot be read, is refused. All of this is re-checked inside `execute`.
+- **Home removal is limited.** Only a home at the standard location (useradd's `HOME`/`<user>`) that no other account uses (its own home or one inside it) can be removed. Otherwise the option is disabled with the reason, and `execute` refuses a hand-built plan too. This keeps `userdel --remove` away from a home such as `/srv` or `/`.
+- **Typed confirmation.** "Confirm Delete" stays disabled, and Enter does nothing, until the account name (and, with removal, the home path) is typed exactly. Cancelling is audited with the option that was selected.
+- **Verification, no retry.** After running, the state is read again:
+  - lock/unlock: password state;
+  - disable/enable: expiry;
+  - delete: whether the user entry and the home still exist.
+  - Differences are reported. A failure says what is now true ("the account still exists; /home/bob still exists. Nothing was retried").
+- **Audit:** `user.lock`, `user.unlock`, `user.disable`, `user.enable`, `user.delete` (details include `remove_home`), each linked to a `user_activity` row. Closing the chooser records nothing; declining a confirmation is recorded as `cancelled`.
+- **Footer at 80 columns:** the Users-tab labels are short (`c New`, `l Lock`, `d Delete`) and `r` is listed only in `?` help, so `q Quit` stays visible.
+
+## Stage 4.5: group membership and sudo
+
+- **Commands:**
+  - add: `usermod --append --groups GROUP -- USER`; the argument rule refuses `--groups` without `--append`, which would replace every supplementary group;
+  - remove: `gpasswd --delete USER GROUP`;
+  - sudo: the same two commands with `sudo`.
+- **What is offered.** `g` lists only groups the user can be added to, or removed from. Excluded:
+  - the blocked root-equivalent groups (`root`, `shadow`, `disk`, `kmem`);
+  - the administrative groups (`sudo`, `admin`), which go through `s` instead;
+  - the user's primary group and the groups they already belong to.
+  - Privileged groups are labelled (`docker (root-equivalent)`, `adm (privileged)`), and their confirmation dialog is marked as dangerous.
+  - The policy re-checks whatever was chosen, at planning and again inside `execute`.
+- **sudo.** `s` reads the current membership and proposes grant or revoke.
+  - Revoking from root, the session's account or the last known viable administrator is refused.
+  - Grant warns that the user can then run any command as root, that PyOctopus does not verify effective sudo privileges, and that an account without a usable password cannot authenticate to sudo.
+  - Revoke warns that open sessions may keep the sudo group until they log out (sudo's default `group_source` uses the session's group list), and that `/etc/sudoers.d` or `admin` can still grant sudo.
+- **Timing.** Group changes apply from the user's next login; every group confirmation says so.
+- **Audit names** follow the other account actions: `user.group_add`, `user.group_remove`, `user.sudo_grant`, `user.sudo_revoke`. These replace the Stage 4.1 names (`group.member_add` …), which no record had used. The group, `sudo` for the sudo actions, is stored in the audit details and the `user_activity` row.
+- **Verification, no retry.** After running, the group file is read again and the user's membership compared with the expected result. Differences are reported; a failure says the membership is unchanged (or that it changed anyway).
+- **Footer at 80 columns.** With five per-account keys, the Users tab shows them in a hint line (`c new  l lock  d delete  g groups  s sudo  ⏎ details`) instead of the footer. `?` help lists every key, and a test checks each hint key is documented.
+
+## Stage 4.6: SSH public keys
+
+Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key design"), with no general-purpose file command.
+
+- **One fixed helper, run as the target user** (`core/ssh_key_helper.py`):
+  - Command: `sudo -n -u USER -- python3 -I -S -c <its exact source> list | add HASH | remove FINGERPRINT HASH`.
+  - **Exact source only.** The `python3` argument rule accepts only that source, byte for byte.
+  - **As a target user only.** The runner allows `python3` only through `as_user` (`sudo -n -u`), never as root, and `as_user` for nothing else. Root is refused as a target, and so is any account outside the human UID range.
+  - **Standalone.** The helper is standard-library only, so it runs with `-I -S` without PyOctopus installed for that user. A rule test checks it imports nothing from PyOctopus and starts no processes.
+- **File safety (inside the helper):**
+  - The home comes from the password database.
+  - Every step is opened relative to the previous directory with `O_NOFOLLOW`. A symlinked `~/.ssh` or `authorized_keys`, a non-regular file, a file owned by someone else, a group/world-writable home, or a file over 1 MiB is refused.
+  - `~/.ssh` is created `0700` if missing and tightened to `0700` when changed. `authorized_keys` is written `0600` through an `O_EXCL|O_NOFOLLOW` temporary file, which is fsynced and renamed into place.
+  - Every other line (comments, option lines, unreadable lines) is kept byte for byte.
+  - Running as the user means the kernel confines any mistake to files that user could already change.
+- **Stale views are refused.** Add and remove carry the SHA256 of the file content the administrator saw. A file changed in between is refused ("changed since it was shown"); nothing is retried.
+- **Keys:**
+  - **Accepted types:** `ssh-ed25519`, `ssh-rsa` (at least 2048 bits, with a warning below 3072), `ecdsa-sha2-nistp256/384/521` and the two FIDO `sk-` types. DSA is refused.
+  - **Checks:** the binary key must match its declared type (Ed25519 length, ECDSA curve and point, RSA modulus). Private keys, several lines, control characters and key options (`command=`, `from=` …) are refused; `ssh-keygen` would accept options, so PyOctopus rejects them itself.
+  - **Fingerprints:** SHA256, identical to `ssh-keygen -l` (tested against real keys).
+- **Non-default key paths.** `sudo -n sshd -T -C user=USER,host=localhost,addr=127.0.0.1` (its own exact rule) reports the effective `AuthorizedKeysFile`, `Match` blocks included. If it is not `.ssh/authorized_keys .ssh/authorized_keys2`, the list and the confirmation warn that changes may have no effect. If `sshd` is not installed, that is said too.
+- **Protection:**
+  - Human accounts only.
+  - Removing a key from the account running PyOctopus is refused, because it could cut off the administrator's own SSH access. Adding one is allowed.
+  - Duplicates (same key, any comment) are refused.
+  - Key options on a line being removed are pointed out.
+- **Audit:**
+  - Actions are `user.ssh_key_add` and `user.ssh_key_remove`, linked to `user_activity`.
+  - Details hold the fingerprint, type, comment and the verification result. The key itself is never stored.
+  - The recorded command abbreviates the helper as `<PyOctopus authorized_keys helper ID>` (the first 12 hex characters of its source's SHA256), not its full source. `AuditEntry.finish` and `record_cancelled` gained the small parameters needed for this.
+- **Verification, no retry.** After a change the helper lists the file again; the key's presence, the `0600`/`0700` modes and ownership are checked and differences reported.
+- **Tests never touch a real `~/.ssh`.** `ssh_sim` runs the real helper in-process against homes under `tmp_path`, and an automatic fixture makes the helper's own-home lookup fail in every non-VM test.
+- **VM test fixes (found by running `pytest -m vm` on the VM desktop):**
+  - On Ubuntu 24.04+, `usermod --unlock` on a password-less (`!`) account exits 0 but leaves it locked. PyOctopus's verification reports "not unlocked as expected", and the test now expects exactly that; a separate test does a real lock/unlock round trip on an account with a password.
+  - `ssh.service` is socket-activated and inactive from the console, so the services test checks `systemd-journald.service` instead.
+
+## ServAnvil ideas deliberately not adopted
+
+- **Running the whole application as root.** It conflicts with least privilege.
+- **Undo derived from audit records.** It is not in the approved scope, and inverse commands are risky.
+- **Editing `sshd_config` in place.** ServAnvil writes the file directly, without `sshd -t` validation. PyOctopus only checks the effective SSH configuration (`sshd -T`) and never edits it.
+- **firewalld and RHEL-specific paths.**

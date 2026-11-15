@@ -1,0 +1,218 @@
+"""Argument rules for the account-management commands (User & Access, Stage 4).
+
+The runner's allowlist is per executable, which is not enough for these tools: one extra flag
+changes their meaning completely. ``userdel --remove`` deletes the home directory, and ``usermod -G``
+without ``-a`` replaces every supplementary group. So each of these commands may only be run in
+the exact shapes listed here; anything else raises CommandNotAllowed before a process starts.
+
+Each shape ends with ``--`` before the account name where the tool accepts it, so a name can
+never be read as an option. Names are re-validated here even though services validate them
+first (defence in depth). The dangerous groups and the root account are refused here as well,
+whatever the calling code decided.
+
+Only the read-only shapes of ``passwd`` and ``chage`` are allowed: password setting is outside
+PyOctopus. No general-purpose file command (cat, tee, mv, chmod …) is allowed.
+
+Stage 4.6 adds two:
+
+* ``python3`` only as ``python3 -I -S -c <the exact source of core/ssh_key_helper.py> OP …``. Any
+  other code is refused, and the runner allows python3 only as a target user (``sudo -u``), never
+  as root;
+* ``sshd`` only as the read-only ``sshd -T -C user=USER,host=localhost,addr=127.0.0.1``, which
+  reports the effective AuthorizedKeysFile for that user.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+
+from pyoctopus.core import ssh_key_helper
+from pyoctopus.core.errors import CommandNotAllowed, ValidationError
+from pyoctopus.core.validators import validate_gecos, validate_group_name, validate_username
+
+# Membership of these groups is equivalent to root (raw disks, kernel memory, password hashes).
+BLOCKED_GROUPS = frozenset({"root", "shadow", "disk", "kmem"})
+_SHELL_PATH = re.compile(r"/[A-Za-z0-9._/-]{1,255}")
+
+Rule = Callable[[Sequence[str]], None]
+
+
+def _refuse(command: str, args: Sequence[str]) -> CommandNotAllowed:
+    return CommandNotAllowed(f"'{command}' is not allowed with these arguments: {list(args)!r}.")
+
+
+def _user(value: str) -> None:
+    try:
+        name = validate_username(value)
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+    if name != value or name == "root":
+        raise CommandNotAllowed(f"Account '{value}' cannot be changed by PyOctopus.")
+
+
+def _group(value: str) -> None:
+    try:
+        name = validate_group_name(value)
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+    if name != value or name in BLOCKED_GROUPS:
+        raise CommandNotAllowed(f"Group '{value}' cannot be assigned by PyOctopus.")
+
+
+def _shell(value: str) -> None:
+    if not _SHELL_PATH.fullmatch(value) or "/../" in value + "/" or "//" in value:
+        raise CommandNotAllowed(f"Invalid login shell path '{value}'.")
+
+
+def _comment(value: str) -> None:
+    try:
+        if validate_gecos(value) != value:
+            raise ValidationError("Comment has leading or trailing spaces.")
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+
+
+def _ends_with_user(command: str, args: Sequence[str], prefix_len: int) -> None:
+    if len(args) != prefix_len + 2 or args[prefix_len] != "--":
+        raise _refuse(command, args)
+    _user(args[-1])
+
+
+def useradd(args: Sequence[str]) -> None:
+    """useradd --create-home --user-group --shell SHELL [--comment TEXT] -- USER"""
+    head = ["--create-home", "--user-group", "--shell"]
+    if list(args[:3]) != head or len(args) < 6:
+        raise _refuse("useradd", args)
+    _shell(args[3])
+    rest = list(args[4:])
+    if rest[0] == "--comment":
+        if len(rest) < 2:
+            raise _refuse("useradd", args)
+        _comment(rest[1])
+        rest = rest[2:]
+    if len(rest) != 2 or rest[0] != "--":
+        raise _refuse("useradd", args)
+    _user(rest[1])
+
+
+# Each shape: the fixed leading options, and the checker for the one value that follows them (None: no value).
+# The shape is then completed by "-- USER".
+_USERMOD_SHAPES: tuple[tuple[tuple[str, ...], Callable[[str], None] | None], ...] = (
+    (("--comment",), _comment),
+    (("--shell",), _shell),
+    (("--lock",), None),                          # password lock only; SSH keys still work
+    (("--unlock",), None),
+    (("--expiredate", "1"), None),                # disable: expire the account (blocks every login, SSH keys too)
+    (("--expiredate", ""), None),                 # enable: clear the expiry date (password lock unchanged)
+    (("--append", "--groups"), _group),           # one supplementary group, never replacing the others
+)
+
+
+def usermod(args: Sequence[str]) -> None:
+    for options, check in _USERMOD_SHAPES:
+        n = len(options)
+        if tuple(args[:n]) != options:
+            continue
+        if check is None:
+            if len(args) == n + 2:
+                _ends_with_user("usermod", args, n)
+                return
+            continue
+        if len(args) == n + 3:
+            check(args[n])
+            _ends_with_user("usermod", args, n + 1)
+            return
+    raise _refuse("usermod", args)
+
+
+def userdel(args: Sequence[str]) -> None:
+    """userdel -- USER, or userdel --remove -- USER (never -f / --force, never the short -r).
+
+    Deletion keeps the home directory by default. ``--remove`` (home and mail spool) is the
+    separately approved opt-in of Stage 4.4; the service allows it only for a home at the standard
+    location that no other account uses, after a second typed confirmation.
+    """
+    if args and args[0] == "--remove":
+        _ends_with_user("userdel", args, 1)
+    else:
+        _ends_with_user("userdel", args, 0)
+
+
+def gpasswd(args: Sequence[str]) -> None:
+    """gpasswd --delete USER GROUP"""
+    if len(args) != 3 or args[0] != "--delete":
+        raise _refuse("gpasswd", args)
+    _user(args[1])
+    _group(args[2])
+
+
+def passwd(args: Sequence[str]) -> None:
+    """passwd --status --all  (read-only: lock state without password hashes)"""
+    if list(args) != ["--status", "--all"]:
+        raise _refuse("passwd", args)
+
+
+def chage(args: Sequence[str]) -> None:
+    """chage --list -- USER  (read-only: account expiry)"""
+    if len(args) != 3 or tuple(args[:2]) != ("--list", "--"):
+        raise _refuse("chage", args)
+    try:
+        validate_username(args[2])
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+
+
+HELPER_SOURCE = open(ssh_key_helper.__file__, encoding="utf-8").read()
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+
+
+def _expected_hash(value: str) -> None:
+    if value != ssh_key_helper.NO_FILE and not _SHA256_HEX.fullmatch(value):
+        raise CommandNotAllowed("Invalid authorized_keys content hash.")
+
+
+def python3(args: Sequence[str]) -> None:
+    """python3 -I -S -c HELPER_SOURCE list | add HASH | remove FINGERPRINT HASH"""
+    if list(args[:3]) != ["-I", "-S", "-c"] or len(args) < 5 or args[3] != HELPER_SOURCE:
+        raise CommandNotAllowed("python3 may only run PyOctopus's own authorized_keys helper.")
+    op, rest = args[4], list(args[5:])
+    if op == "list" and not rest:
+        return
+    if op == "add" and len(rest) == 1:
+        _expected_hash(rest[0])
+        return
+    if op == "remove" and len(rest) == 2 and _FINGERPRINT.fullmatch(rest[0]):
+        _expected_hash(rest[1])
+        return
+    raise CommandNotAllowed(f"Unknown authorized_keys helper operation: {[op, *rest]!r}.")
+
+
+def sshd(args: Sequence[str]) -> None:
+    """sshd -T -C user=USER,host=localhost,addr=127.0.0.1  (read-only configuration test)"""
+    if len(args) != 3 or list(args[:2]) != ["-T", "-C"]:
+        raise _refuse("sshd", args)
+    prefix, suffix = "user=", ",host=localhost,addr=127.0.0.1"
+    spec = args[2]
+    if not (spec.startswith(prefix) and spec.endswith(suffix)):
+        raise _refuse("sshd", args)
+    try:
+        validate_username(spec[len(prefix):-len(suffix)])
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+
+
+# Commands that may run only as a (non-root) target user, never as root; see CommandRunner.build_argv.
+AS_USER_ONLY = frozenset({"python3"})
+
+ARGUMENT_RULES: dict[str, Rule] = {
+    "useradd": useradd,
+    "usermod": usermod,
+    "userdel": userdel,
+    "gpasswd": gpasswd,
+    "passwd": passwd,
+    "chage": chage,
+    "python3": python3,
+    "sshd": sshd,
+}

@@ -1,0 +1,56 @@
+"""Shared services handed to the UI: one database, one runner, one audit trail."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+
+from pyoctopus.config import Settings
+from pyoctopus.core.preflight import PreflightCheck
+from pyoctopus.core.privilege import PrivilegeStatus
+from pyoctopus.core.runner import Runner
+from pyoctopus.db.database import Database
+from pyoctopus.db.repositories import SystemEventRepository
+from pyoctopus.services.accounts import AccountReader
+from pyoctopus.services.alerts import ThresholdAlerter
+from pyoctopus.services.audit import AuditService
+from pyoctopus.services.firewall_status import UfwStatusReader
+from pyoctopus.services.monitoring import ProcessTerminator, SystemMonitor
+from pyoctopus.services.service_status import ServiceStatusReader
+from pyoctopus.services.user_admin import AccountAdmin
+
+
+@dataclass
+class AppContext:
+    settings: Settings
+    db: Database
+    runner: Runner
+    audit: AuditService
+    system_events: SystemEventRepository
+    privileges: PrivilegeStatus
+    preflight: list[PreflightCheck]
+    monitor: SystemMonitor
+    firewall: UfwStatusReader
+    terminator: ProcessTerminator
+    alerter: ThresholdAlerter
+    services: ServiceStatusReader
+    accounts: AccountReader
+    # Set by attach_account_admin(): it needs this context's live sudo state.
+    account_admin: AccountAdmin | None = field(default=None)
+
+    @property
+    def sudo_available(self) -> bool:
+        return self.privileges.is_root or self.privileges.sudo_cached
+
+    def attach_account_admin(self, session_users: frozenset[str], **overrides) -> AccountAdmin:
+        from pyoctopus.db.repositories import UserActivityRepository
+        from pyoctopus.services.account_policy import ProtectionPolicy
+        from pyoctopus.services.user_admin import logged_in_users
+        self.account_admin = AccountAdmin(
+            self.runner, self.audit, UserActivityRepository(self.db), self.accounts,
+            ProtectionPolicy(session_users), sudo_available=lambda: self.sudo_available,
+            logged_in=lambda: logged_in_users(self.monitor), **overrides)
+        return self.account_admin
+
+    def set_sudo_cached(self, cached: bool) -> None:
+        self.privileges = replace(self.privileges, sudo_cached=cached)
+        self.firewall.invalidate()

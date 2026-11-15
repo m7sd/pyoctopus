@@ -1,0 +1,96 @@
+# PyOctopus
+
+A terminal-based Linux administration system with integrated security management features, for single-host Ubuntu and Debian systems. Final Year Project.
+
+**Status: Stage 4.6.** User & Access Management (module 3) covers all seven required capabilities: account information; creating, locking/unlocking, disabling/enabling and deleting local users; group membership; sudo-group membership; and SSH public keys. Modifying an account's comment or login shell is not exposed in the interface yet.
+
+- **Done:** the foundation (database, audit trail, command runner, validation), the **Dashboard** (CPU, memory, disk, active users, running services, firewall state and overall system health) and **System Monitoring** (CPU, memory, disks, network, connections, processes, sessions, and confirmed process termination).
+- **In progress (Stage 4):** **User & Access** — a Users and Groups screen (UIDs, groups and memberships, homes, shells, human/system accounts; password lock and expiry state when sudo is authenticated), a details view, **user creation** (`c`), **password lock/unlock and account disable/enable** (`l`) and **deletion** (`d`: type the account name; the home directory is kept unless you opt in and type its path), **group membership** (`g`), **sudo-group membership** (`s`) and **SSH public keys** (`k`: list, add one pasted public key, remove one; done by a fixed helper running as that user). Every change shows the exact command, asks first and is audited.
+- **Not yet built:** modules 4–7 (Service Management, Firewall, Security, and Audit & Reporting) are still placeholders, planned for later development stages.
+
+Module numbers (1–7, also the shortcut keys) are not development stages: Dashboard and System Monitoring (modules 1 and 2) were built in Stage 3.
+
+## Requirements
+
+- Ubuntu 22.04+ or Debian 12+ (developed on Ubuntu 26.04, evaluated on an Ubuntu Server 24.04 VM)
+- Python 3.11 or newer
+- An ordinary user account that is a member of `sudo` (for administrative actions) and `adm` (for reading system logs)
+
+## Install
+
+```bash
+cd pyoctopus
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+```
+
+## Run
+
+```bash
+.venv/bin/pyoctopus               # start the TUI
+.venv/bin/pyoctopus --preflight   # print environment checks and exit
+.venv/bin/pyoctopus --db /tmp/test.db --debug
+```
+
+Run PyOctopus as your normal user, **not** with `sudo`. When an action needs root, PyOctopus runs that one command through `sudo -n`. Press `a` to authenticate: the interface suspends, `sudo` itself asks for your password on the real terminal, and PyOctopus never sees the password.
+
+PyOctopus opens straight onto the Dashboard and is fully usable from the keyboard; the mouse is optional (click modules, tabs and buttons; scroll tables). The footer shows the keys that apply where the focus is, and `?` lists them all.
+
+| Key | Action |
+|---|---|
+| `1`–`7` | Open a module (focus moves into it) |
+| `↑` `↓` `Enter` | Module menu: move / open the highlighted module |
+| `Esc` | Leave the process filter, or return to the module menu; cancels dialogs |
+| `Tab` / `Shift+Tab` | Move focus between areas |
+| `[` / `]` | System Monitoring: previous / next section · User & Access: Users / Groups tab |
+| `/` | System Monitoring: filter processes · User & Access: filter the current tab |
+| `Enter` | User & Access › Users: details of the selected account |
+| `r` | User & Access: refresh (re-reads password and expiry state when sudo is authenticated) |
+| `c` | User & Access › Users: create a local user (needs sudo; asks for confirmation) |
+| `l` | User & Access › Users: lock / unlock the password, disable / enable the account |
+| `d` / `Delete` | User & Access › Users: delete the account (typed confirmation) |
+| `g` | User & Access › Users: add to / remove from a supplementary group |
+| `s` | User & Access › Users: grant / revoke membership of the sudo group |
+| `k` | User & Access › Users: SSH public keys (`a` add, `d` remove in the key list) |
+| `s` / `t` | System Monitoring › Processes: change sort / terminate the selected process (asks for confirmation) |
+| `←` `→` `Enter` / `y` `n` | Dialogs: choose a button and press it / confirm or cancel (Cancel is selected first) |
+| `a` | Authenticate sudo |
+| `?` | Keyboard help |
+| `q` | Quit |
+
+## Files
+
+| Path | Contents |
+|---|---|
+| `~/.local/share/pyoctopus/pyoctopus.db` | SQLite database (audit trail, events, reports); mode 0600 |
+| `~/.local/state/pyoctopus/pyoctopus.log` | Diagnostic log; mode 0600 |
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest               # unit, database and UI tests (no system changes)
+.venv/bin/python -m pytest --cov=pyoctopus
+```
+
+Tests marked `vm` run real administrative commands and are skipped unless both conditions hold:
+
+```bash
+PYOCTOPUS_VM_TESTS=1 PYOCTOPUS_VM_HOSTNAMES=<vm-hostname> .venv/bin/python -m pytest -m vm
+```
+
+Run them only inside the isolated evaluation VM, from a snapshot, after `sudo -v`. The full procedure is in `docs/vm-verification-stage3.md`.
+
+## Layout
+
+```
+src/pyoctopus/
+  cli.py, app.py, context.py, config.py
+  core/      runner (only subprocess caller), privilege, validators, preflight, errors, results
+  db/        connection, migrations (PRAGMA user_version), repositories for the six tables
+  services/  business logic, no UI imports (audit service so far)
+  ui/        Textual screens, dialogs, stylesheet
+tests/       unit, db, ui, integration (vm)
+docs/        design decisions and reference-project notes
+```
+
+See `docs/design-decisions.md` for the reasoning behind each design choice.

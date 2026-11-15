@@ -1,0 +1,261 @@
+#banner {
+    height: 1;
+    padding: 0 1;
+    background: $boost;
+    color: $text-muted;
+}
+
+#body {
+    height: 1fr;
+}
+
+#nav {
+    width: 26;
+    border-right: solid $primary;
+}
+
+#content {
+    width: 1fr;
+    padding: 1 2;
+}
+
+.module-title {
+    text-style: bold;
+    color: $accent;
+    margin-bottom: 1;
+}
+
+.module-status {
+    color: $warning;
+    margin-bottom: 1;
+}
+
+ConfirmDialog, InputDialog, ErrorDialog, CreateUserDialog {
+    align: center middle;
+}
+
+.dialog {
+    width: 70;
+    height: auto;
+    max-height: 100%;
+    padding: 1 2;
+    border: thick $primary;
+    background: $surface;
+}
+
+.dialog-danger {
+    border: thick $error;
+}
+
+.dialog-body {
+    height: auto;
+    max-height: 45vh;
+}
+
+.dialog-title {
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+.dialog-command {
+    margin-top: 1;
+    color: $warning;
+}
+
+.dialog-error {
+    color: $error;
+    height: auto;
+}
+
+.dialog-buttons {
+    height: auto;
+    margin-top: 1;
+    align-horizontal: right;
+}
+
+.dialog-buttons Button {
+    margin-left: 1;
+}
+
+.live-view {
+    height: 1fr;
+}
+
+#dash-health {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#dash-tiles {
+    layout: grid;
+    grid-size: 3;
+    grid-gutter: 0 1;
+    grid-rows: auto;
+    height: auto;
+}
+
+.tile {
+    height: auto;
+    min-height: 6;
+    border: round $primary;
+    border-title-color: $accent;
+    padding: 0 1;
+}
+
+.section-title {
+    text-style: bold;
+    margin-top: 1;
+}
+
+#dash-audit, #dash-alerts {
+    height: auto;
+    max-height: 10;
+}
+
+.status-line {
+    height: 1;
+    color: $text-muted;
+}
+
+.section-summary {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#mon-tabs, #acct-tabs {
+    height: 1fr;
+}
+
+#mon-tabs DataTable, #acct-tabs DataTable {
+    height: 1fr;
+}
+
+#proc-filter {
+    margin-bottom: 1;
+}
+
+#acct-status {
+    height: auto;
+    max-height: 4;
+    color: $text-muted;
+}
+
+/* ---- Branding (ui/widgets/brand.py) */
+
+#brand {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#brand-wordmark {
+    height: 3;
+}
+
+#brand-tagline {
+    color: $text-muted;
+}
+
+#brand-line {
+    display: none;
+}
+
+Screen.-short #brand-wordmark, Screen.-short #brand-tagline {
+    display: none;
+}
+
+Screen.-short #brand-line {
+    display: block;
+}
+
+/* ---- Small terminals: 80x24 Ubuntu Server console or SSH window */
+
+Screen.-narrow #nav {
+    width: 24;
+}
+
+Screen.-narrow #content {
+    padding: 1 1;
+}
+
+Screen.-narrow #dash-tiles {
+    grid-size: 2;
+}
+
+Screen.-short #content {
+    padding: 0 1;
+}
+
+/* ---- Visible keyboard focus. Every border keeps its width, so the layout does not move with focus.
+   Single and double lines are used because the Linux console font has them. */
+
+#nav:focus {
+    border-right: double $accent;
+}
+
+#dashboard, .module-panel, .live-view DataTable {
+    border-left: blank;
+}
+
+#dashboard:focus, .module-panel:focus, .live-view DataTable:focus {
+    border-left: solid $accent;
+}
+
+/* ---- Help (ui/widgets/help.py) */
+
+HelpScreen, UserDetailsScreen {
+    align: center middle;
+}
+
+.help-dialog {
+    width: 80;
+    max-width: 100%;
+    height: 90%;
+    max-height: 100%;
+}
+
+#help-body, #details-body {
+    height: 1fr;
+}
+
+#help-mouse {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+/* ---- Create user form (ui/screens/users.py): compact fields so it fits 80x24 */
+
+
+.create-dialog Input, .create-dialog Select {
+    width: 100%;
+}
+
+#new-summary {
+    color: $text-muted;
+}
+
+/* ---- Group membership dialog and the Users-tab action hint (ui/screens/users.py) */
+
+.group-row {
+    height: 1;
+}
+
+.group-row Select {
+    width: 1fr;
+}
+
+.group-row Button {
+    width: 10;
+    margin-left: 1;
+}
+
+#user-actions {
+    height: 1;
+    color: $text-muted;
+}
+
+/* ---- SSH keys dialog (ui/screens/users.py) */
+
+#key-list {
+    height: auto;
+    max-height: 8;
+}
