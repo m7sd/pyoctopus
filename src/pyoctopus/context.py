@@ -16,6 +16,7 @@ from pyoctopus.services.audit import AuditService
 from pyoctopus.services.firewall_status import UfwStatusReader
 from pyoctopus.services.monitoring import ProcessTerminator, SystemMonitor
 from pyoctopus.services.firewall_admin import FirewallAdmin
+from pyoctopus.services.security_audit import SecurityScanner
 from pyoctopus.services.service_admin import ServiceAdmin
 from pyoctopus.services.service_status import ServiceStatusReader
 from pyoctopus.services.user_admin import AccountAdmin
@@ -42,6 +43,8 @@ class AppContext:
     service_admin: ServiceAdmin | None = field(default=None)
     # Set by attach_firewall_admin() (Firewall Management, Stage 6.1).
     firewall_admin: FirewallAdmin | None = field(default=None)
+    # Set by attach_security_scanner() (Security, Stage 7.1).
+    security_scanner: SecurityScanner | None = field(default=None)
 
     @property
     def sudo_available(self) -> bool:
@@ -67,6 +70,13 @@ class AppContext:
                                             sudo_available=lambda: self.sudo_available,
                                             on_change=self.firewall.invalidate, **overrides)
         return self.firewall_admin
+
+    def attach_security_scanner(self, **overrides) -> SecurityScanner:
+        from pyoctopus.db.repositories import SecurityEventRepository
+        self.security_scanner = SecurityScanner(
+            self.runner, self.audit, SecurityEventRepository(self.db), self.accounts, self.firewall,
+            sudo_available=lambda: self.sudo_available, thresholds=self.settings.thresholds, **overrides)
+        return self.security_scanner
 
     def set_sudo_cached(self, cached: bool) -> None:
         self.privileges = replace(self.privileges, sudo_cached=cached)

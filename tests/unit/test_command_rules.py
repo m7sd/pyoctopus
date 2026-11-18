@@ -165,3 +165,39 @@ def test_runner_keeps_the_dashboards_ufw_status():
     assert runner.build_argv(["ufw", "status"], True) == ["sudo", "-n", "--", "ufw", "status"]
     with pytest.raises(CommandNotAllowed):
         runner.build_argv(["ufw", "reset"], True)
+
+
+# ---- journalctl (Stage 7.1): one read-only shape, the SSH units' journal of the last 24 hours
+
+from pyoctopus.core.command_rules import JOURNALCTL_SSH, journalctl  # noqa: E402
+
+JOURNALCTL_REFUSED = [
+    [], ["--vacuum-time=1s"], ["--vacuum-size=1K"], ["--rotate"], ["--flush"], ["--sync"], ["--relinquish-var"],
+    ["--setup-keys"], ["--update-catalog"], ["-f"], ["--unit=ssh.service"], [*JOURNALCTL_SSH, "--follow"],
+    [*JOURNALCTL_SSH[:-1]], ["--unit=sshd.service", "--unit=ssh.service", *JOURNALCTL_SSH[2:]],
+    ["--unit=cron.service", "--unit=sshd.service", *JOURNALCTL_SSH[2:]], ["--directory=/tmp", *JOURNALCTL_SSH],
+    ["--output=export", *JOURNALCTL_SSH],
+]
+
+
+def test_the_journalctl_shape_is_read_only():
+    journalctl(list(JOURNALCTL_SSH))
+    assert set(JOURNALCTL_SSH) == {"--unit=ssh.service", "--unit=sshd.service", "--since=-24h",
+                                   "--output=short-iso", "--no-pager", "--quiet"}
+
+
+@pytest.mark.parametrize("args", JOURNALCTL_REFUSED, ids=lambda a: " ".join(a)[:50] or "empty")
+def test_refused_journalctl_shapes(args):
+    with pytest.raises(CommandNotAllowed):
+        journalctl(args)
+
+
+def test_runner_refuses_journal_maintenance_before_starting_anything():
+    calls = []
+    runner = make_runner(calls)
+    assert runner.build_argv(["journalctl", *JOURNALCTL_SSH], True) == ["sudo", "-n", "--", "journalctl",
+                                                                        *JOURNALCTL_SSH]
+    for argv in (["journalctl", "--vacuum-time=1s"], ["journalctl", "--rotate"]):
+        with pytest.raises(CommandNotAllowed):
+            runner.run(argv, privileged=True)
+    assert calls == []

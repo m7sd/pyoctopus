@@ -409,6 +409,50 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
 - **The `a` key.** The app's "authenticate sudo" key is also the firewall's "add rule" key. The view's `check_action` enables add-rule only while sudo is authenticated, so before that `a` still authenticates and afterwards it adds a rule.
 - **Tests.** `ufw_sim` is a stateful fake `ufw` (and `sshd -T`) that accepts only the rule's shapes, requires sudo, and lists IPv4 rows before IPv6 like ufw. The VM tests in `tests/integration/test_vm_firewall.py` are read-only.
 
+## Stage 7.1: Security posture scan and SSH login monitoring (module 6)
+
+- **Scope.** This stage covers two of module 6's three capabilities: configuration checks with recommendations, and SSH login monitoring with brute-force detection. Administrator-initiated IP blocking needs a new `ufw insert 1 deny from ADDRESS` shape and the plan → confirm → execute flow, so it is deferred to Stage 7.2. Until then the remediation text shows the command.
+- **Read-only by construction** (`services/security_audit.py`):
+  - The scanner reads files under an injectable `root`, so tests use a fake host tree and never read the real `/etc`, `/proc` or `/sys`.
+  - The only commands are `sshd -T` (the existing `user=root` shape), `ufw status`, and one new `journalctl` shape.
+  - Every remediation is text for the administrator to review and run. PyOctopus applies none of them.
+- **A `journalctl` argument rule.** It accepts exactly `--unit=ssh.service --unit=sshd.service --since=-24h --output=short-iso --no-pager --quiet`. Maintenance options (`--vacuum-*`, `--rotate`, `--flush`, `--setup-keys`, …), `--follow` and any other shape are refused before anything runs.
+- **Findings.** Each has:
+  - a severity (FAIL, WARN, INFO, PASS) and a category (SSH, Network, Accounts, Kernel, System);
+  - the observed value, the recommended value, why it matters, and the remediation.
+  - They are sorted worst first. Missing files, missing privileges and unreadable sources become INFO findings or notes, never errors.
+  - PASS findings carry no remediation.
+- **SSH settings.**
+  - **With sudo**, the effective values come from `sshd -T`, which resolves `Include`, drop-ins and defaults exactly as sshd does.
+  - **Without sudo**, `/etc/ssh/sshd_config` and its `Include` files are parsed: the first value wins, `Match` blocks end the global section, and unset keywords take the OpenSSH defaults. A drop-in that only root can read is reported in a note (its values are then missing), and authenticating gives the effective values.
+  - **Severity:** `PermitRootLogin yes` and `PermitEmptyPasswords yes` are FAIL. `prohibit-password` is WARN: key-only, but still a direct root login. `PasswordAuthentication yes`, `MaxAuthTries` above 4 and `X11Forwarding yes` are WARN.
+- **Login monitoring.**
+  - **Source.** `/var/log/auth.log` is read when the user is in `adm`; otherwise the journal, unprivileged first, then with sudo if that returned nothing. Both ISO (Ubuntu 23.10+, `short-iso`) and traditional syslog timestamps are parsed. Rotated logs are not read; the scan says so.
+  - **Counting.** Every `Failed …` line is one attempt. An `Invalid user` connection counts once only if no `Failed …` line follows for the same address and port, as happens on key-only servers. Source addresses must parse as IP addresses, because log lines contain attacker-chosen user names.
+  - **Brute force.** A source with at least `failed_ssh_attempts` failures (default 5) within any sliding `failed_ssh_window_minutes` window (default 10, both from the existing settings) is WARN. A successful login from that source after its burst started is FAIL: the password may have been guessed.
+  - **Events.** Detections go into the existing `security_events` table. The fingerprint `ssh_bruteforce:IP:BURST_START` makes re-scans idempotent. Severity is `high`, or `critical` after a successful login.
+- **Network.**
+  - **Firewall state.** The live UFW state (sudo) gives PASS or FAIL. With only `ufw.conf` readable, `ENABLED=yes` is INFO, because the live state is unconfirmed, and `ENABLED=no` is FAIL.
+  - **Default policy.** A default incoming policy of `allow` is FAIL.
+  - **Listeners.** These are read from `/proc/net/{tcp,tcp6,udp,udp6}`, not `ss`, so no new command is needed. A sensitive service (databases, SMB/NFS, RDP/VNC, Redis, Docker API, …) listening on all addresses is FAIL without an active firewall and WARN with one.
+- **Accounts and files.**
+  - Accounts come from the existing `AccountReader`. An extra UID 0 account is FAIL; a system account with a shell from `/etc/shells` is WARN.
+  - File ownership and mode come from `lstat`: not root-owned, group/world-writable, a world-readable `/etc/shadow`, or a symlink is FAIL.
+- **Kernel and AppArmor.**
+  - These are read from `/proc/sys` and `/sys/module/apparmor`.
+  - Disabled ASLR and missing symlink/hardlink protection are FAIL; partial ASLR, IP forwarding and accepting redirects are WARN. Forwarding is often intentional (Docker, VPN), and the rationale says so.
+- **Scans are on demand.** A scan runs when the view is first shown, on `r` and after sudo authentication (when next shown, if another module is open). It never runs on a timer, since each scan is audited and, with sudo, each command is logged by sudo.
+- **Audit.** Every scan is audited as `security.scan` in module `security`. The details hold the counts per severity, whether sudo was used, and the IDs of the failed checks.
+- **Dashboard.** The "SSH login failures" tile now shows the latest scan's failed-login count and brute-force sources. It does not read the log itself every 2 seconds.
+- **UI** (`ui/screens/security.py`):
+  - A summary line ("X passed · Y warnings · Z failed · N info", the scan time and whether sudo was used), then the notes.
+  - The hint line `/ filter  ⏎ details  r re-scan`, a filter, and the table (Severity, Category, Check, Status / value).
+  - Enter opens a scrollable details dialog.
+  - Focus starts on the table, and it fits 80×24.
+- **Tests.**
+  - `make_security_root` in `tests/conftest.py` builds the fake host tree, including a burst of failed logins.
+  - `tests/integration/test_vm_security.py` is VM-only and read-only: it checks that file metadata is unchanged after a real scan and compares results with `ufw status` and `/proc`.
+
 ## ServAnvil ideas deliberately not adopted
 
 - **Running the whole application as root.** It conflicts with least privilege.

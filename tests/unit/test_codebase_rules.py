@@ -86,13 +86,14 @@ def test_runner_allowlist_is_exactly_the_reviewed_set():
     from pyoctopus.core.runner import DEFAULT_ALLOWED_COMMANDS
     assert DEFAULT_ALLOWED_COMMANDS == {"true", "systemctl", "loginctl", "ufw", "kill",
                                         "useradd", "usermod", "userdel", "gpasswd", "passwd", "chage",
-                                        "python3", "sshd"}
+                                        "python3", "sshd", "journalctl"}
 
 
 def test_every_account_command_has_an_argument_rule():
     from pyoctopus.core.command_rules import ARGUMENT_RULES
     from pyoctopus.core.runner import DEFAULT_ALLOWED_COMMANDS
-    account_commands = {"useradd", "usermod", "userdel", "gpasswd", "passwd", "chage", "python3", "sshd"}
+    account_commands = {"useradd", "usermod", "userdel", "gpasswd", "passwd", "chage", "python3", "sshd",
+                        "journalctl"}
     assert account_commands <= set(ARGUMENT_RULES)
     assert set(ARGUMENT_RULES) <= DEFAULT_ALLOWED_COMMANDS
 

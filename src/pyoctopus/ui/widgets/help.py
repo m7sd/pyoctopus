@@ -68,6 +68,11 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("t", "Turn the firewall on or off (warns when enabling would block SSH)"),
         ("r", "Refresh the rules"),
     )),
+    ("Security", (
+        ("/", "Filter findings by severity, category, check or value"),
+        ("Enter", "Details: why it matters, current vs recommended value, remediation"),
+        ("r", "Re-scan (read-only; after 'a', SSH and firewall checks use the live values)"),
+    )),
     ("Dialogs", (
         ("← → / Tab", "Move between buttons (Cancel is selected first)"),
         ("Enter", "Press the selected button"),

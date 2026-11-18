@@ -289,6 +289,19 @@ def ufw(args: Sequence[str]) -> None:
     raise _refuse("ufw", args)
 
 
+# ---- journalctl (Security, Stage 7.1): SSH log lines of the last 24 hours, read-only
+
+JOURNALCTL_SSH = ("--unit=ssh.service", "--unit=sshd.service", "--since=-24h", "--output=short-iso",
+                  "--no-pager", "--quiet")
+
+
+def journalctl(args: Sequence[str]) -> None:
+    """Exactly one shape: the SSH units' journal for the last 24 hours. Never --vacuum, --rotate,
+    --flush, --merge of other units or any other option."""
+    if tuple(args) != JOURNALCTL_SSH:
+        raise _refuse("journalctl", args)
+
+
 # Commands that may run only as a (non-root) target user, never as root; see CommandRunner.build_argv.
 AS_USER_ONLY = frozenset({"python3"})
 
@@ -303,4 +316,5 @@ ARGUMENT_RULES: dict[str, Rule] = {
     "sshd": sshd,
     "systemctl": systemctl,
     "ufw": ufw,
+    "journalctl": journalctl,
 }

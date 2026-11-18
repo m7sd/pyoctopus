@@ -53,6 +53,8 @@ DEFAULT_ALLOWED_COMMANDS: frozenset[str] = frozenset({
     "chage",       # read-only: 'chage --list -- <user>'
     # Stage 4.6: the authorized_keys helper (exact source, as the target user only) and 'sshd -T'.
     "python3", "sshd",
+    # Stage 7.1: the SSH units' journal of the last 24 hours (one read-only shape), when auth.log is unreadable.
+    "journalctl",
 })
 
 # Classic sudo and sudo-rs (default on Ubuntu 25.10+) word these differently.

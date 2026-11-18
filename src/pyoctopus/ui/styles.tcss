@@ -202,7 +202,7 @@ Screen.-short #content {
 
 /* ---- Help (ui/widgets/help.py) */
 
-HelpScreen, UserDetailsScreen {
+HelpScreen, UserDetailsScreen, FindingDetailsScreen {
     align: center middle;
 }
 
@@ -213,7 +213,7 @@ HelpScreen, UserDetailsScreen {
     max-height: 100%;
 }
 
-#help-body, #details-body {
+#help-body, #details-body, #sec-details-body {
     height: 1fr;
 }
 
@@ -248,7 +248,7 @@ HelpScreen, UserDetailsScreen {
     margin-left: 1;
 }
 
-#fw-actions, #svc-actions, #user-actions {
+#fw-actions, #svc-actions, #user-actions, #sec-actions {
     height: 1;
     color: $text-muted;
 }
@@ -298,4 +298,15 @@ AddRuleDialog {
 
 .group-row Input {
     width: 1fr;
+}
+
+/* ---- Security (ui/screens/security.py) */
+
+#security-table {
+    height: 1fr;
+}
+
+#sec-summary {
+    height: auto;
+    max-height: 4;
 }

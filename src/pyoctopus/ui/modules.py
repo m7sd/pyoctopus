@@ -48,7 +48,7 @@ MODULES: tuple[ModuleInfo, ...] = (
         "Allow/deny ports and source addresses",
         "List and delete numbered rules",
     )),
-    ModuleInfo("6", "security", "Security", None, (
+    ModuleInfo("6", "security", "Security", 7, (
         "SSH login monitoring and brute-force detection",
         "Security configuration checks with recommendations",
         "Administrator-initiated IP blocking via the firewall module",

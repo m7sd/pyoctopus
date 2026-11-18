@@ -35,7 +35,7 @@ async def test_dashboard_shows_real_readings_from_monitor(app_context):
         assert "40.0%" in tile(app, "disk") and "60.0 GiB free" in tile(app, "disk")
         assert "Host: " in tile(app, "system") and "sudo not authenticated" in tile(app, "system")
         assert "0 active session(s)" in tile(app, "sessions")
-        assert "Security module (module 6)" in tile(app, "ssh")
+        assert "Not scanned yet" in tile(app, "ssh") and "Security (6)" in tile(app, "ssh")
         assert "No audited actions yet." in table_text(app, "#dash-audit")
         assert "No alerts." in table_text(app, "#dash-alerts")
 

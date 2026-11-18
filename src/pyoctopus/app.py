@@ -23,6 +23,7 @@ from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.ui.screens.monitoring import MonitoringView
 from pyoctopus.ui.screens.placeholder import ModulePlaceholder
 from pyoctopus.ui.screens.firewall import FirewallView
+from pyoctopus.ui.screens.security import SecurityView
 from pyoctopus.ui.screens.services import ServicesView
 from pyoctopus.ui.screens.users import AccountsView
 from pyoctopus.ui.widgets.brand import NAME, TAGLINE
@@ -31,7 +32,7 @@ from pyoctopus.ui.widgets.help import HelpScreen
 log = logging.getLogger(__name__)
 
 LIVE_VIEWS = {"dashboard": DashboardView, "monitoring": MonitoringView, "users": AccountsView,
-              "services": ServicesView, "firewall": FirewallView}
+              "services": ServicesView, "firewall": FirewallView, "security": SecurityView}
 
 
 class ModuleMenu(ListView):
@@ -196,6 +197,7 @@ class PyOctopusApp(App):
         accounts.invalidate_privileged()
         accounts.refresh_now()          # no-op unless the view is visible; otherwise read when next shown
         self.query_one(FirewallView).refresh_now()
+        self.query_one(SecurityView).invalidate()       # sshd -T and the live firewall state need sudo
         if self.ctx.privileges.sudo_cached:
             self.notify("sudo credentials cached.", title="Authenticated")
         else:

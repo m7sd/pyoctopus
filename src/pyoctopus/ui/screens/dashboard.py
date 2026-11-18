@@ -68,10 +68,6 @@ class DashboardView(LiveRefresh, VerticalScroll):
     def on_mount(self) -> None:
         self.query_one("#dash-audit", DataTable).add_columns("Time", "Module", "Action", "Target", "Outcome")
         self.query_one("#dash-alerts", DataTable).add_columns("Time", "Severity", "Event", "Message")
-        self.query_one("#tile-ssh", Static).update(Text(
-            "Not available yet: SSH login monitoring will be part of the Security module (module 6), "
-            "planned for a later development stage.",
-            style="dim"))
 
     # ---- worker thread
 
@@ -109,6 +105,7 @@ class DashboardView(LiveRefresh, VerticalScroll):
         self._tile("firewall", self._firewall_text(data.firewall_configured, data.firewall_live))
         self._tile("sessions", self._sessions_text(data.sessions))
         self._tile("services", self._services_text(data.services))
+        self._tile("ssh", self._ssh_text())
         self.query_one("#dash-health", Static).update(self._health_text(data.health))
         self._fill_audit(data.audit_rows, data.db_error)
         self._fill_alerts(data.alert_rows, data.db_error)
@@ -131,6 +128,24 @@ class DashboardView(LiveRefresh, VerticalScroll):
 
     def _tile(self, tile_id: str, content: Text) -> None:
         self.query_one(f"#tile-{tile_id}", Static).update(content)
+
+    def _ssh_text(self) -> Text:
+        """From the latest Security scan (module 6); the Dashboard does not read the SSH log itself."""
+        scanner = self.ctx.security_scanner
+        result = scanner.last if scanner is not None else None
+        if result is None:
+            return Text("Not scanned yet: open Security (6) to scan the SSH log.", style="dim")
+        found = {f.id: f for f in result.findings}
+        logins, brute = found.get("ssh.failed_logins"), found.get("ssh.brute_force")
+        text = Text()
+        if logins is None:
+            return text.append("SSH log unavailable (see Security, 6).", "yellow")
+        text.append("Failed (24 h): ", "bold").append_text(fmt.clip(logins.value, 60)).append("\n")
+        if brute is not None:
+            style = {"FAIL": "bold red", "WARN": "yellow"}.get(brute.severity, "green")
+            text.append("Brute force: ", "bold").append_text(fmt.clip(brute.value, 60, style)).append("\n")
+        text.append(f"Scanned {result.finished.replace('T', ' ')[11:16]} · 6 for details", "dim")
+        return text
 
     def _system_text(self, host: HostInfo) -> Text:
         p = self.ctx.privileges

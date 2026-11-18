@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import os
 import socket
@@ -587,7 +588,8 @@ NSS_ONLY_ACCOUNTS = {"ldapuser"}      # pretend these exist in another NSS sourc
 
 @pytest.fixture
 def app_context(settings: Settings, db: Database, audit: AuditService, fake_runner: FakeRunner,
-                fake_ps: FakePsutil, ufw_conf: Path, account_reader: AccountReader, tmp_path: Path) -> AppContext:
+                fake_ps: FakePsutil, ufw_conf: Path, account_reader: AccountReader, tmp_path: Path,
+                security_root: Path) -> AppContext:
     privileges = PrivilegeStatus(user="tester", hostname="testhost", is_root=False,
                                  groups=frozenset({"sudo", "adm"}), sudo_cached=False)
     checks = [PreflightCheck("os", "ok", "Ubuntu 24.04 LTS")]
@@ -609,7 +611,87 @@ def app_context(settings: Settings, db: Database, audit: AuditService, fake_runn
     defaults = tmp_path / "fake-default-ufw"
     defaults.write_text('DEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\nDEFAULT_FORWARD_POLICY="DROP"\n')
     ctx.attach_firewall_admin(defaults_path=defaults)
+    ctx.attach_security_scanner(root=security_root, owner_uid=os.getuid(), now=lambda: SECURITY_NOW)
     return ctx
+
+
+# ---- Security (Stage 7.1): a fake host tree for SecurityScanner(root=...). Nothing under the real / is read.
+SECURITY_NOW = dt.datetime(2026, 11, 18, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def _log_time(minutes_ago: float) -> str:
+    return (SECURITY_NOW - dt.timedelta(minutes=minutes_ago)).isoformat(timespec="microseconds")
+
+
+FAKE_AUTH_LOG = "\n".join([
+    # 203.0.113.9: six failures in five minutes (a brute-force burst at the default 5-in-10-min threshold)
+    *(f"{_log_time(60 - i)} testhost sshd[{100 + i}]: Failed password for invalid user admin from 203.0.113.9 "
+      f"port {40000 + i} ssh2" for i in range(6)),
+    # 198.51.100.7: two failures, below the threshold
+    f"{_log_time(30)} testhost sshd[200]: Failed password for root from 198.51.100.7 port 50000 ssh2",
+    f"{_log_time(29)} testhost sshd[201]: Invalid user oracle from 198.51.100.7 port 50001",
+    # an ordinary successful login, and noise that must be ignored
+    f"{_log_time(10)} testhost sshd[300]: Accepted publickey for tester from 192.0.2.10 port 51000 ssh2",
+    f"{_log_time(5)} testhost sudo:   tester : TTY=pts/0 ; PWD=/home/tester ; USER=root ; COMMAND=/usr/bin/true",
+    f"{_log_time(60 * 30)} testhost sshd[90]: Failed password for root from 203.0.113.50 port 1 ssh2",  # too old
+]) + "\n"
+FAKE_PROC_TCP = """\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1
+   1: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1
+   2: 00000000:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000   112        0 3 1
+   3: 0A00020F:0016 0A000202:C350 01 00000000:00000000 00:00000000 00000000     0        0 4 1
+"""
+FAKE_PROC_TCP6 = """\
+  sl  local_address                         remote_address                        st tx_queue rx_queue
+   0: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 00000000:00000000
+"""
+FAKE_PROC_UDP = """\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 00000000:0044 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 5 2 0 0
+"""
+
+
+def make_security_root(root: Path, **overrides: str | None) -> Path:
+    """Writes a fake host tree; ``overrides`` maps a relative path to new content (None: leave it out)."""
+    files: dict[str, tuple[str, int]] = {
+        "etc/ssh/sshd_config": ("Include /etc/ssh/sshd_config.d/*.conf\nPort 22\nPermitRootLogin yes\n"
+                                "PasswordAuthentication yes\nX11Forwarding yes\n"
+                                "Match User backup\n    PermitRootLogin no\n", 0o644),
+        "etc/ssh/sshd_config.d/50-cloud-init.conf": ("PasswordAuthentication no\n", 0o644),
+        "etc/default/ufw": ('DEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n', 0o644),
+        "etc/passwd": (FAKE_PASSWD, 0o644),
+        "etc/shadow": ("root:*:19000:0:99999:7:::\n", 0o640),
+        "proc/net/tcp": (FAKE_PROC_TCP, 0o444),
+        "proc/net/tcp6": (FAKE_PROC_TCP6, 0o444),
+        "proc/net/udp": (FAKE_PROC_UDP, 0o444),
+        "proc/net/udp6": ("  sl  local_address remote_address st\n", 0o444),
+        "proc/sys/kernel/randomize_va_space": ("2\n", 0o444),
+        "proc/sys/net/ipv4/ip_forward": ("1\n", 0o444),
+        "proc/sys/net/ipv4/conf/all/accept_redirects": ("0\n", 0o444),
+        "proc/sys/fs/protected_symlinks": ("1\n", 0o444),
+        "proc/sys/fs/protected_hardlinks": ("1\n", 0o444),
+        "sys/module/apparmor/parameters/enabled": ("Y\n", 0o444),
+        "var/log/auth.log": (FAKE_AUTH_LOG, 0o640),
+    }
+    for relative, text in overrides.items():
+        if text is None:
+            files.pop(relative, None)
+        else:
+            files[relative] = (text, files.get(relative, ("", 0o644))[1])
+    for relative, (text, mode) in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.chmod(0o600)                   # rewriting a read-only /proc stand-in
+        path.write_text(text)
+        path.chmod(mode)
+    return root
+
+
+@pytest.fixture
+def security_root(tmp_path: Path) -> Path:
+    return make_security_root(tmp_path / "fake-host")
 
 
 def _on_approved_vm() -> bool:
