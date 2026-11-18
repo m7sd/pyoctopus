@@ -43,7 +43,7 @@ MODULES: tuple[ModuleInfo, ...] = (
         "Start, stop, restart, enable and disable services",
         "Service status and recent journal entries",
     )),
-    ModuleInfo("5", "firewall", "Firewall", None, (
+    ModuleInfo("5", "firewall", "Firewall", 6, (
         "UFW status, enable and disable",
         "Allow/deny ports and source addresses",
         "List and delete numbered rules",

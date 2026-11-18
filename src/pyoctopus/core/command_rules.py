@@ -29,7 +29,17 @@ from collections.abc import Callable, Sequence
 
 from pyoctopus.core import ssh_key_helper
 from pyoctopus.core.errors import CommandNotAllowed, ValidationError
-from pyoctopus.core.validators import validate_gecos, validate_group_name, validate_service_unit, validate_username
+from pyoctopus.core.validators import (
+    validate_firewall_action,
+    validate_firewall_source,
+    validate_gecos,
+    validate_group_name,
+    validate_port,
+    validate_protocol,
+    validate_rule_number,
+    validate_service_unit,
+    validate_username,
+)
 
 # Membership of these groups is equivalent to root (raw disks, kernel memory, password hashes).
 BLOCKED_GROUPS = frozenset({"root", "shadow", "disk", "kmem"})
@@ -236,6 +246,49 @@ def systemctl(args: Sequence[str]) -> None:
     raise _refuse("systemctl", args)
 
 
+# ---- ufw (Firewall Management, Stage 6.1; the dashboard uses 'ufw status')
+
+UFW_READ = (("status",), ("status", "verbose"), ("status", "numbered"), ("app", "list"), ("--version",),
+            ("show", "added"))
+UFW_TOGGLE = (("--force", "enable"), ("disable",))
+
+
+def _exact(value: str, validator) -> None:
+    """The argument must already be in the validator's canonical form (no spaces, case or leading zeros)."""
+    try:
+        canonical = validator(value)
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+    if str(canonical) != value:
+        raise CommandNotAllowed(f"'{value}' is not in canonical form ({canonical}).")
+
+
+def ufw(args: Sequence[str]) -> None:
+    """Read-only status shapes; enable/disable; allow|deny|limit PORT/PROTO; allow|deny|limit from SOURCE
+    to any port PORT proto PROTO; --force delete NUMBER. Never reset, default, route, logging, insert,
+    app profiles or any other flag."""
+    args = list(args)
+    if tuple(args) in UFW_READ or tuple(args) in UFW_TOGGLE:
+        return
+    if len(args) == 3 and args[:2] == ["--force", "delete"]:
+        _exact(args[2], validate_rule_number)
+        return
+    if len(args) == 2:
+        _exact(args[0], validate_firewall_action)
+        port, sep, proto = args[1].partition("/")
+        if sep:
+            _exact(port, validate_port)
+            _exact(proto, validate_protocol)
+            return
+    if len(args) == 9 and args[1] == "from" and args[3:6] == ["to", "any", "port"] and args[7] == "proto":
+        _exact(args[0], validate_firewall_action)
+        _exact(args[2], validate_firewall_source)
+        _exact(args[6], validate_port)
+        _exact(args[8], validate_protocol)
+        return
+    raise _refuse("ufw", args)
+
+
 # Commands that may run only as a (non-root) target user, never as root; see CommandRunner.build_argv.
 AS_USER_ONLY = frozenset({"python3"})
 
@@ -249,4 +302,5 @@ ARGUMENT_RULES: dict[str, Rule] = {
     "python3": python3,
     "sshd": sshd,
     "systemctl": systemctl,
+    "ufw": ufw,
 }

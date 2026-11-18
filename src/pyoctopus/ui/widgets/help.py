@@ -61,6 +61,13 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("e", "Enable / disable at boot (needs sudo; asks first)"),
         ("r", "Refresh the service list"),
     )),
+    ("Firewall", (
+        ("/", "Filter rules by port, action or source"),
+        ("a", "Add a rule (once sudo is authenticated; before that, 'a' authenticates sudo)"),
+        ("d", "Delete the selected rule (the last rule allowing SSH is protected)"),
+        ("t", "Turn the firewall on or off (warns when enabling would block SSH)"),
+        ("r", "Refresh the rules"),
+    )),
     ("Dialogs", (
         ("← → / Tab", "Move between buttons (Cancel is selected first)"),
         ("Enter", "Press the selected button"),

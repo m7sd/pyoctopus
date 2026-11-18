@@ -104,6 +104,32 @@ def validate_ip_or_network(value: str) -> str:
         raise ValidationError(f"Invalid IP address or network '{text}'.") from None
 
 
+FIREWALL_ACTIONS = ("allow", "deny", "limit")
+MAX_RULE_NUMBER = 9999
+
+
+def validate_firewall_action(value: str) -> str:
+    action = str(value).strip().lower()
+    if action not in FIREWALL_ACTIONS:
+        raise ValidationError(f"Invalid firewall action '{value}': use allow, deny or limit.")
+    return action
+
+
+def validate_rule_number(value: str | int) -> int:
+    text = str(value).strip()
+    if not _ASCII_DIGITS.fullmatch(text) or not 1 <= int(text) <= MAX_RULE_NUMBER:
+        raise ValidationError(f"Invalid rule number '{text}': must be between 1 and {MAX_RULE_NUMBER}.")
+    return int(text)
+
+
+def validate_firewall_source(value: str) -> str:
+    """A source address or network for a rule: canonical form, never 'everywhere' (omit the source instead)."""
+    source = validate_ip_or_network(value)
+    if source in ("0.0.0.0/0", "::/0"):
+        raise ValidationError("A source of 0.0.0.0/0 or ::/0 means anywhere; leave the source empty instead.")
+    return source
+
+
 def validate_unit_name(value: str) -> str:
     """Validate a systemd unit name, adding '.service' when no unit type is given."""
     text = str(value).strip()

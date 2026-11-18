@@ -73,6 +73,7 @@ def build_context(settings: Settings, runner: Runner | None = None, which=shutil
     )
     ctx.attach_account_admin(session_accounts())
     ctx.attach_service_admin()
+    ctx.attach_firewall_admin()
     return ctx
 
 

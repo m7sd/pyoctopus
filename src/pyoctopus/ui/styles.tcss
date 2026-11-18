@@ -248,7 +248,7 @@ HelpScreen, UserDetailsScreen {
     margin-left: 1;
 }
 
-#svc-actions, #user-actions {
+#fw-actions, #svc-actions, #user-actions {
     height: 1;
     color: $text-muted;
 }
@@ -278,4 +278,24 @@ HelpScreen, UserDetailsScreen {
 
 ServiceDetailsScreen, LifecycleDialog {
     align: center middle;
+}
+
+/* ---- Firewall (ui/screens/firewall.py) */
+
+#firewall-table {
+    height: 1fr;
+}
+
+#fw-status {
+    height: auto;
+    max-height: 4;
+    color: $text-muted;
+}
+
+AddRuleDialog {
+    align: center middle;
+}
+
+.group-row Input {
+    width: 1fr;
 }

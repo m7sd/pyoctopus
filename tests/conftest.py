@@ -487,6 +487,101 @@ def systemd_sim(fake_runner: FakeRunner) -> dict:
     return state
 
 
+@pytest.fixture
+def ufw_sim(fake_runner: FakeRunner) -> dict:
+    """A stateful stand-in for ufw (and 'sshd -T' for the SSH port). Changes need privileged=True.
+
+    state["rules"]: logical rules {"action", "to", "source", "families"} in creation order; numbered output
+    lists the IPv4 rows first, then IPv6, like ufw. state["active"]; state["sshd"]: "port 22\n" or None
+    (not installed); state["fail"][verb] = (code, stderr) with verb in enable/disable/add/delete;
+    state["no_effect"] = {verbs}. Nothing reaches the real firewall.
+    """
+    def rule(action, to, source="Anywhere", families=("v4", "v6")):
+        return {"action": action, "to": to, "source": source, "families": list(families)}
+    state = {"active": True, "sshd": "port 22\n", "fail": {}, "no_effect": set(), "changes": [],
+             "rules": [rule("ALLOW", "22/tcp"), rule("ALLOW", "80/tcp"),
+                       rule("ALLOW", "3306/tcp", "10.0.0.0/8", ("v4",))]}
+    real_run = fake_runner.run
+
+    def rows():
+        listed = []
+        for family in ("v4", "v6"):
+            for r in state["rules"]:
+                if family in r["families"]:
+                    suffix = " (v6)" if family == "v6" else ""
+                    source = r["source"] + (" (v6)" if family == "v6" and r["source"] == "Anywhere" else "")
+                    listed.append((r, family, r["to"] + suffix, source))
+        return listed
+
+    def result(argv, out="", code=0, err="", outcome=Outcome.SUCCESS, privileged=True):
+        return CommandResult(("sudo", "-n", "--", *argv) if privileged else tuple(argv), code, out, err, 2,
+                             outcome, privileged)
+
+    def run(argv, *, privileged=False, timeout=None, input_text=None, as_user=None):
+        argv = list(argv)
+        if argv[:1] == ["sshd"] and "user=root,host=localhost,addr=127.0.0.1" in argv:
+            fake_runner.calls.append((tuple(argv), privileged))
+            if state["sshd"] is None:
+                return CommandResult(tuple(argv), None, "", "Command not found: sshd", 0, Outcome.ERROR, privileged)
+            return result(argv, state["sshd"])
+        if argv[:1] != ["ufw"]:
+            return real_run(argv, privileged=privileged, timeout=timeout, input_text=input_text, as_user=as_user)
+        from pyoctopus.core.command_rules import ufw as rule_check
+        rule_check(argv[1:])                                         # the sim only answers allowed shapes
+        fake_runner.calls.append((tuple(argv), privileged))
+        assert privileged, "ufw needs root"
+        args = argv[1:]
+        status = "active" if state["active"] else "inactive"
+        if args == ["status"]:
+            return result(argv, f"Status: {status}\n")
+        if args == ["status", "numbered"]:
+            if not state["active"]:
+                return result(argv, "Status: inactive\n")
+            lines = ["Status: active", "", "     To                         Action      From",
+                     "     --                         ------      ----"]
+            for n, (_r, _f, to, source) in enumerate(rows(), 1):
+                lines.append(f"[{n:>2}] {to:<27}{_r['action'] + ' IN':<12}{source}")
+            return result(argv, "\n".join(lines) + "\n")
+        if args == ["show", "added"]:
+            lines = ["Added user rules (see 'ufw status' for running firewall):"]
+            for r in state["rules"]:
+                port, _, proto = r["to"].partition("/")
+                if r["source"] == "Anywhere":
+                    lines.append(f"ufw {r['action'].lower()} {r['to']}")
+                else:
+                    lines.append(f"ufw {r['action'].lower()} from {r['source']} to any port {port} proto {proto}")
+            return result(argv, "\n".join(lines if len(lines) > 1 else lines + ["(None)"]) + "\n")
+        verb = {"--force": "enable" if args[-1] == "enable" else "delete", "disable": "disable"}.get(args[0], "add")
+        state["changes"].append(tuple(args))
+        if verb in state["fail"]:
+            code, err = state["fail"][verb]
+            return result(argv, "", code, err, Outcome.FAILURE)
+        if verb in state["no_effect"]:
+            return result(argv, "")
+        if verb == "enable":
+            state["active"] = True
+            return result(argv, "Firewall is active and enabled on system startup\n")
+        if verb == "disable":
+            state["active"] = False
+            return result(argv, "Firewall stopped and disabled on system startup\n")
+        if verb == "delete":
+            r, family, _to, _src = rows()[int(args[2]) - 1]
+            r["families"].remove(family)
+            if not r["families"]:
+                state["rules"].remove(r)
+            return result(argv, "Rule deleted\n")
+        if len(args) == 2:
+            new = rule(args[0].upper(), args[1])
+        else:
+            source = args[2]
+            new = rule(args[0].upper(), f"{args[6]}/{args[8]}", source, ("v6",) if ":" in source else ("v4",))
+        state["rules"].append(new)
+        return result(argv, "Rule added\nRule added (v6)\n")
+
+    fake_runner.run = run
+    return state
+
+
 NSS_ONLY_ACCOUNTS = {"ldapuser"}      # pretend these exist in another NSS source (LDAP …)
 
 
@@ -511,6 +606,9 @@ def app_context(settings: Settings, db: Database, audit: AuditService, fake_runn
     ctx.attach_account_admin(frozenset({"tester"}), nss_exists=lambda name: name in NSS_ONLY_ACCOUNTS,
                              path_exists=lambda path: (tmp_path / "fake-root" / path.lstrip("/")).exists())
     ctx.attach_service_admin()
+    defaults = tmp_path / "fake-default-ufw"
+    defaults.write_text('DEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\nDEFAULT_FORWARD_POLICY="DROP"\n')
+    ctx.attach_firewall_admin(defaults_path=defaults)
     return ctx
 
 

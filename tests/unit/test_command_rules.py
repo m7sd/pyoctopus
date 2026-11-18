@@ -118,3 +118,50 @@ def test_custom_runner_configuration_cannot_weaken_the_rules():
     with pytest.raises(TypeError):
         CommandRunner(["userdel"], argument_rules={"userdel": lambda args: None})
     assert set(ARGUMENT_RULES) <= DEFAULT_ALLOWED_COMMANDS
+
+
+# ---- ufw (Stage 6.1)
+
+from pyoctopus.core.command_rules import ufw  # noqa: E402
+
+UFW_ALLOWED = [
+    ["status"], ["status", "verbose"], ["status", "numbered"], ["app", "list"], ["--version"], ["show", "added"],
+    ["--force", "enable"], ["disable"], ["--force", "delete", "3"], ["--force", "delete", "9999"],
+    ["allow", "22/tcp"], ["deny", "53/udp"], ["limit", "22/tcp"],
+    ["allow", "from", "10.0.0.0/8", "to", "any", "port", "22", "proto", "tcp"],
+    ["deny", "from", "203.0.113.7", "to", "any", "port", "80", "proto", "tcp"],
+    ["limit", "from", "2001:db8::/32", "to", "any", "port", "22", "proto", "tcp"],
+]
+UFW_REFUSED = [
+    ["reset"], ["--force", "reset"], ["default", "allow"], ["default", "deny", "incoming"], ["route", "allow", "80"],
+    ["logging", "off"], ["enable"], ["--force", "disable"], ["reload"], ["insert", "1", "allow", "22/tcp"],
+    ["delete", "3"], ["--force", "delete", "0"], ["--force", "delete", "10000"], ["--force", "delete", "03"],
+    ["--force", "delete", "allow", "22/tcp"], ["allow", "22"], ["allow", "OpenSSH"], ["allow", "22/tcp;id"],
+    ["allow", "0/tcp"], ["allow", "65536/tcp"], ["allow", "022/tcp"], ["allow", "22/icmp"], ["allow", "22/TCP"],
+    ["reject", "22/tcp"], ["Allow", "22/tcp"], ["allow", "in", "22/tcp"], ["allow", "22/tcp", "comment", "x"],
+    ["allow", "from", "10.0.0.5/8", "to", "any", "port", "22", "proto", "tcp"],     # not canonical (10.0.0.0/8)
+    ["allow", "from", "0.0.0.0/0", "to", "any", "port", "22", "proto", "tcp"],
+    ["allow", "from", "any", "to", "any", "port", "22", "proto", "tcp"],
+    ["allow", "from", "10.0.0.0/8", "to", "10.0.0.1", "port", "22", "proto", "tcp"],
+    ["allow", "from", "10.0.0.0/8", "to", "any", "port", "22:25", "proto", "tcp"],
+    ["allow", "from", "10.0.0.0/8", "to", "any", "app", "OpenSSH"], ["app", "info", "OpenSSH"],
+    ["status", "verbose", "numbered"], ["--dry-run", "allow", "22/tcp"], [],
+]
+
+
+@pytest.mark.parametrize("args", UFW_ALLOWED, ids=lambda a: " ".join(a)[:50])
+def test_allowed_ufw_shapes(args):
+    ufw(args)
+
+
+@pytest.mark.parametrize("args", UFW_REFUSED, ids=lambda a: " ".join(a)[:50] or "empty")
+def test_refused_ufw_shapes(args):
+    with pytest.raises(CommandNotAllowed):
+        ufw(args)
+
+
+def test_runner_keeps_the_dashboards_ufw_status():
+    runner = CommandRunner(euid=1000)
+    assert runner.build_argv(["ufw", "status"], True) == ["sudo", "-n", "--", "ufw", "status"]
+    with pytest.raises(CommandNotAllowed):
+        runner.build_argv(["ufw", "reset"], True)

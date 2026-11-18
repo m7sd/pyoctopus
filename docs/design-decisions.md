@@ -386,6 +386,29 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
   - `systemd_sim` is a stateful fake `systemctl` that answers only shapes the rule accepts and requires sudo for changes.
   - The VM tests in `tests/integration/test_vm_services.py` are read-only: they list, read and build plans, but never change a service.
 
+## Stage 6.1: Firewall Management (module 5)
+
+- **A `ufw` argument rule.** `ufw` had been allowlisted without one; the dashboard's `ufw status` keeps working. The rule allows:
+  - **read-only:** `status`, `status verbose`, `status numbered`, `app list`, `--version` and `show added`. The last is needed because `ufw status numbered` lists no rules while UFW is inactive, so it is the only way to check for an SSH rule before enabling;
+  - **changes:** `--force enable`, `disable`, `allow|deny|limit PORT/PROTO`, `allow|deny|limit from SOURCE to any port PORT proto PROTO` and `--force delete N`.
+  - Every value must already be in canonical form (no leading zeros, upper case or uncanonical networks), so what is confirmed is exactly what runs.
+  - **Refused:** `reset`, `default`, `route`, `logging`, `insert`, `reload`, `reject`, app profiles, port ranges, comments, unprefixed `delete`/`enable` (which would prompt), `0.0.0.0/0` / `::/0`, and any other flag.
+- **Validators:** firewall action (allow/deny/limit), rule number (1–9999) and source (canonical IPv4/IPv6 address or network, never "everywhere"). The existing port and protocol validators are reused.
+- **SSH anti-lockout** (`services/firewall_policy.py`, pure functions):
+  - **The SSH port comes from `sshd -T`.** It uses the existing `sshd` rule with `user=root`, so the check is not hard-wired to 22. If the port can't be read, 22 is assumed and the view says so; if sshd is not installed there is nothing to protect.
+  - **A rule "allows SSH"** when it is ALLOW or LIMIT for incoming traffic to `OpenSSH`, `Anywhere`, or a TCP/unqualified port, list or range that includes the SSH port, from any source.
+  - **Enable.** Enabling while incoming traffic is denied by default and no saved rule allows SSH is allowed, but with a HIGH RISK warning. Existing sessions usually survive; new ones are blocked.
+  - **Delete.** While UFW is active, deleting the last rule allowing SSH for IPv4, or the last for IPv6, is refused. ufw lists the two families as separate numbered rules, so deleting only the IPv4 one would still lock out IPv4 administrators.
+  - **Deny.** Adding a `deny` on the SSH port is a HIGH RISK warning: ufw applies the first matching rule.
+- **No-ops and duplicates.** Enabling an active firewall, disabling an inactive one and adding an existing rule are all refused. Duplicates are compared by action, port, protocol and source, including saved rules while UFW is inactive.
+- **Rule numbers shift.** A delete plan remembers the rule text, and `execute` refuses if rule N is no longer that rule. Deleting by number is limited to an active firewall, because inactive rules have no numbers.
+- **Plan → confirm → execute → verify:**
+  - `execute` checks sudo, re-reads the firewall and re-checks the policy, runs the command once (never retried), invalidates the dashboard's cached live state, and re-reads to verify the change took effect.
+  - **Audit:** `firewall.enable`, `firewall.disable`, `firewall.rule_add`, `firewall.rule_delete`, with the rules before and after in the details, plus a row in the existing `firewall_actions` table (operation, port, protocol, source, rule text). Declined confirmations are `cancelled`.
+- **Reading needs root.** `ufw status numbered`, `ufw show added` and `sshd -T` run only when sudo is already authenticated: when the view is shown, on `r`, after authenticating and after a change, never polled. Without sudo the view shows the default policies from `/etc/default/ufw` (world-readable).
+- **The `a` key.** The app's "authenticate sudo" key is also the firewall's "add rule" key. The view's `check_action` enables add-rule only while sudo is authenticated, so before that `a` still authenticates and afterwards it adds a rule.
+- **Tests.** `ufw_sim` is a stateful fake `ufw` (and `sshd -T`) that accepts only the rule's shapes, requires sudo, and lists IPv4 rows before IPv6 like ufw. The VM tests in `tests/integration/test_vm_firewall.py` are read-only.
+
 ## ServAnvil ideas deliberately not adopted
 
 - **Running the whole application as root.** It conflicts with least privilege.
