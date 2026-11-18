@@ -486,6 +486,47 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
   - `ufw_sim` implements `prepend` (first in its family).
   - The VM test only plans a block of a TEST-NET address and checks that `ufw status numbered` is unchanged and nothing was audited.
 
+## Stage 8.1: Audit & Reporting (module 7)
+
+- **Search, not a second log.** The view reads the existing `audit_logs` table and its linked `firewall_actions`, `user_activity` and `reports` rows (`services/reporting.py`). Nothing new is recorded except exports.
+  - **The filter is one text field (`/`)**, so the 80-column hint line needs no extra keys:
+    - free words must all match (case-insensitive) module, action, target, actor, outcome, command, message, the JSON details or a linked row (a username, group, rule text or source address);
+    - tokens narrow further: `module:`, `outcome:` (`failed` = `failure`), `since:30m|24h|7d|DATE` and `until:DATE` (a whole local day).
+    - An unknown module, outcome or date is shown in the summary, and the last valid result stays on screen.
+  - **SQL.** Everything is bound parameters; `%`, `_` and `\` in typed words are escaped, so they match literally. Linked rows are fetched in chunks of 500 ids, below SQLite's variable limit.
+  - **Refresh.** Every 5 seconds while visible, on `r`, and as the filter changes. A result for text that is no longer in the field triggers one more read, so fast typing is never left showing stale rows.
+  - **Limits.** The view shows the newest 500 matching entries and says when more match. Exports include up to 50 000.
+- **Details (`Enter`).** The full record:
+  - UTC and local times, actor, privilege mode, outcome, return code and message;
+  - the exact command as stored after execution (`sudo -n -- …`, shell-quoted), the pretty-printed JSON details, and the linked rows.
+  - Malformed stored JSON is shown as text, not hidden.
+- **Reports.** One report combines:
+  - the filtered audit trail with linked rows and outcome counts;
+  - the latest security scan of the session (its FAIL and WARN findings);
+  - security events and system alerts (warnings and errors, without preflight notices) of the same period.
+  - **Formats:**
+    - **JSON** has sorted keys and a fixed layout, so the same data and clock always give the same file.
+    - **CSV** has one row per entry. Cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (spreadsheet formula injection), and control characters become visible escapes.
+    - **Markdown** escapes `|`, `` ` `` and `\` and removes line breaks in cells.
+  - The report is built before the export's own audit entry is written, so it never lists itself.
+- **Export paths** (`resolve_export_path`):
+  - **Where.** A bare file name goes to the reports directory (`~/.local/share/pyoctopus/reports`, created 0700). Otherwise the canonical (symlink-resolved) directory must be under the home directory, `/tmp` or the reports directory.
+  - **Refused:**
+    - `..`, `~otheruser`, control characters, hidden file names and a directory instead of a file;
+    - an extension that does not match the format (a missing one is added);
+    - `~/.ssh` and `~/.gnupg`, even through a symbolic link.
+    - **Existing targets** (file, directory or symbolic link) are refused: nothing is ever overwritten.
+  - Validation happens in the dialog, so a bad path is corrected there and is not audited, since nothing was attempted.
+- **Atomic, shell-free writing** (`write_atomically`):
+  - The directory is opened with `O_DIRECTORY|O_NOFOLLOW`. The data goes to a hidden temporary file created relative to that descriptor with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600, and is `fsync`ed.
+  - The file is then hard-linked to the final name, which fails instead of replacing a file created in the meantime, and the directory is `fsync`ed. The temporary name is always removed.
+  - A reader therefore sees either no report or the complete one.
+- **Audit.**
+  - Each export is `audit.export` in module `audit`: target = the path; details = format, filter, path, row count, size and SHA-256.
+  - It is also a `reports` row (`audit_activity`, format, period, path, summary, SHA-256) linked to the audit entry and shown in its details.
+  - A write failure (e.g. a full disk) is audited as `error`.
+- **Tests.** `app_context` allows exports only under a fake home and fake `/tmp` in `tmp_path`. The VM test copies the real database with SQLite's backup API from a read-only connection and exports the copy to `tmp_path`, so the real database and host configuration are not modified.
+
 ## ServAnvil ideas deliberately not adopted
 
 - **Running the whole application as root.** It conflicts with least privilege.

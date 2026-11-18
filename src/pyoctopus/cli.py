@@ -75,6 +75,7 @@ def build_context(settings: Settings, runner: Runner | None = None, which=shutil
     ctx.attach_service_admin()
     ctx.attach_firewall_admin()
     ctx.attach_security_scanner()
+    ctx.attach_reporting()
     return ctx
 
 

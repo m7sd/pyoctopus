@@ -18,6 +18,7 @@ from pyoctopus.core.results import Outcome
 from pyoctopus.ui.errors import guarded
 from pyoctopus.ui.format import sanitize
 from pyoctopus.ui.modules import MODULE_IDS, MODULES
+from pyoctopus.ui.screens.audit import AuditView
 from pyoctopus.ui.screens.dashboard import DashboardView
 from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.ui.screens.monitoring import MonitoringView
@@ -32,7 +33,8 @@ from pyoctopus.ui.widgets.help import HelpScreen
 log = logging.getLogger(__name__)
 
 LIVE_VIEWS = {"dashboard": DashboardView, "monitoring": MonitoringView, "users": AccountsView,
-              "services": ServicesView, "firewall": FirewallView, "security": SecurityView}
+              "services": ServicesView, "firewall": FirewallView, "security": SecurityView,
+              "audit": AuditView}
 
 
 class ModuleMenu(ListView):

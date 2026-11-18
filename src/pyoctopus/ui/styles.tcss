@@ -202,7 +202,7 @@ Screen.-short #content {
 
 /* ---- Help (ui/widgets/help.py) */
 
-HelpScreen, UserDetailsScreen, FindingDetailsScreen {
+HelpScreen, UserDetailsScreen, FindingDetailsScreen, AuditDetailsScreen, ExportDialog {
     align: center middle;
 }
 
@@ -213,7 +213,7 @@ HelpScreen, UserDetailsScreen, FindingDetailsScreen {
     max-height: 100%;
 }
 
-#help-body, #details-body, #sec-details-body {
+#help-body, #details-body, #sec-details-body, #audit-details-body {
     height: 1fr;
 }
 
@@ -248,7 +248,7 @@ HelpScreen, UserDetailsScreen, FindingDetailsScreen {
     margin-left: 1;
 }
 
-#fw-actions, #svc-actions, #user-actions, #sec-actions {
+#fw-actions, #svc-actions, #user-actions, #sec-actions, #audit-actions {
     height: 1;
     color: $text-muted;
 }
@@ -309,4 +309,19 @@ AddRuleDialog {
 #sec-summary {
     height: auto;
     max-height: 4;
+}
+
+/* ---- Audit & Reporting (ui/screens/audit.py) */
+
+#audit-table {
+    height: 1fr;
+}
+
+#audit-summary {
+    height: auto;
+    max-height: 3;
+}
+
+ExportDialog Input, ExportDialog Select {
+    width: 100%;
 }

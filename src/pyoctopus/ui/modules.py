@@ -53,7 +53,7 @@ MODULES: tuple[ModuleInfo, ...] = (
         "Security configuration checks with recommendations",
         "Administrator-initiated IP blocking via the firewall module",
     )),
-    ModuleInfo("7", "audit", "Audit & Reporting", None, (
+    ModuleInfo("7", "audit", "Audit & Reporting", 8, (
         "Searchable audit log of every administrative action",
         "Security, activity and system-health reports",
         "Export to Markdown, JSON or CSV",

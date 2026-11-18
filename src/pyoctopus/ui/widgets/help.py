@@ -74,6 +74,12 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("b", "Block an IP address (the selected finding's offender; needs sudo; shows the ufw command, asks first)"),
         ("r", "Re-scan (read-only; after 'a', SSH and firewall checks use the live values)"),
     )),
+    ("Audit & Reporting", (
+        ("/", "Filter: words (all must match), module:users outcome:denied since:24h|7d|2026-11-01 until:DATE"),
+        ("Enter", "Full record: actor, privilege, exact command, details, linked firewall / user / report rows"),
+        ("e", "Export a JSON, CSV or Markdown report of the filtered entries (asks where; audited)"),
+        ("r", "Refresh now (it also refreshes every 5 seconds while open)"),
+    )),
     ("Dialogs", (
         ("← → / Tab", "Move between buttons (Cancel is selected first)"),
         ("Enter", "Press the selected button"),

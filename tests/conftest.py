@@ -620,6 +620,10 @@ def app_context(settings: Settings, db: Database, audit: AuditService, fake_runn
     # No SSH client by default, whatever the environment the tests run in (tests set it explicitly).
     ctx.attach_firewall_admin(defaults_path=defaults, ssh_clients=lambda: ())
     ctx.attach_security_scanner(root=security_root, owner_uid=os.getuid(), now=lambda: SECURITY_NOW)
+    # Reports may only be written under this fake home and fake /tmp (and the reports directory).
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "tmp").mkdir(exist_ok=True)
+    ctx.attach_reporting(home=tmp_path / "home", temp_dirs=(tmp_path / "tmp",), now=lambda: SECURITY_NOW)
     return ctx
 
 
