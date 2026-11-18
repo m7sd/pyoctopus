@@ -18,11 +18,18 @@ Anti-lockout:
 A rule "allows SSH" when its action is ALLOW or LIMIT for incoming traffic and its destination is
 the OpenSSH application profile, Anywhere, or a TCP (or unqualified) port list/range that includes
 an SSH port, from any source.
+
+Blocking one address (Security, Stage 7.2) uses ``ufw prepend deny from ADDRESS``: ufw puts the rule
+first among the rules of its address family, so it wins over every allow rule, including SSH. The
+address PyOctopus's own SSH session comes from is refused (it would cut the session), as are
+duplicates and IPv6 addresses while ufw's IPv6 support is off.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from pyoctopus.services.account_policy import Decision
@@ -54,6 +61,30 @@ class RuleSpec:
 
     def key(self) -> tuple:
         return (self.action.upper(), str(self.port), self.proto, self.source)
+
+
+@dataclass(frozen=True)
+class BlockSpec:
+    """Deny every incoming connection from one host, ahead of all other rules of its family."""
+
+    address: str           # canonical single address (validate_block_address)
+
+    @property
+    def argv(self) -> tuple[str, ...]:
+        return ("ufw", "prepend", "deny", "from", self.address)
+
+    @property
+    def text(self) -> str:
+        return f"deny from {self.address}"
+
+    @property
+    def v6(self) -> bool:
+        return ":" in self.address
+
+    def blocked_by(self, rule: Rule) -> bool:
+        """An existing DENY/REJECT of all incoming traffic from exactly this address."""
+        return (rule.action in ("DENY", "REJECT") and rule.direction in ("IN", "")
+                and rule.target() == (None, None, None) and rule.source.replace(_V6, "").strip() == self.address)
 
 
 @dataclass(frozen=True)
@@ -172,8 +203,11 @@ def parse_defaults(text: str) -> dict[str, str]:
     defaults = {}
     for line in text.splitlines():
         key, sep, value = line.strip().partition("=")
+        value = value.strip().strip('"').strip("'")
         if sep and key in names:
-            defaults[names[key]] = words.get(value.strip().strip('"').strip("'").upper(), "unknown")
+            defaults[names[key]] = words.get(value.upper(), "unknown")
+        elif sep and key == "IPV6":
+            defaults["ipv6"] = "no" if value.lower() == "no" else "yes"
     return defaults
 
 
@@ -247,4 +281,57 @@ def check_delete(rule: Rule | None, number: int, active: bool, rules: list[Rule]
     warnings = []
     if rule.allows_ssh(ssh_ports):
         warnings.append("This rule allows SSH; other rules still allow it, so access is kept.")
+    return Decision(True, warnings=tuple(warnings))
+
+
+# --------------------------------------------------------------------------- blocking one address
+
+# Local networks (RFC 1918, carrier-grade NAT, link-local, unique-local): blocking one often hits a
+# gateway or a colleague. Not ipaddress.is_private, which also covers the documentation ranges.
+LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
+
+
+def ssh_client_addresses(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """The client address of the SSH session PyOctopus runs in, from SSH_CONNECTION / SSH_CLIENT
+    ("CLIENT_IP CLIENT_PORT …"); an IPv4-mapped IPv6 address also yields its IPv4 form."""
+    found: list[str] = []
+    for name in ("SSH_CONNECTION", "SSH_CLIENT"):
+        words = environ.get(name, "").split()
+        if not words:
+            continue
+        try:
+            address = ipaddress.ip_address(words[0].split("%")[0])
+        except ValueError:
+            continue
+        for text in (str(address), str(getattr(address, "ipv4_mapped", None) or "")):
+            if text and text not in found:
+                found.append(text)
+    return tuple(found)
+
+
+def check_block(spec: BlockSpec, rules: list[Rule], *, active: bool, protected: tuple[str, ...],
+                ipv6_enabled: bool = True, logged_in: tuple[str, ...] = ()) -> Decision:
+    """``protected``: this session's SSH client address(es); ``logged_in``: users logged in from the address."""
+    if spec.address in protected:
+        return Decision.refuse(f"{spec.address} is the address of your own SSH connection (SSH_CONNECTION). "
+                               "Blocking it would lock you out: this session survives, but every new SSH "
+                               "connection from it would be refused. Use the console or another address.")
+    if spec.v6 and not ipv6_enabled:
+        return Decision.refuse("IPv6 support is off in /etc/default/ufw (IPV6=no), so ufw cannot add an IPv6 rule.")
+    existing = next((r for r in rules if spec.blocked_by(r)), None)
+    if existing is not None:
+        return Decision.refuse(f"{spec.address} is already blocked (rule '{existing.text}').")
+    family = "IPv6" if spec.v6 else "IPv4"
+    warnings = [f"The rule goes first among the {family} rules, so it blocks every port from {spec.address}, "
+                "SSH included, ahead of any allow rule."]
+    if logged_in:
+        warnings.insert(0, f"Logged in from {spec.address} now: {', '.join(logged_in)}. New connections are "
+                           "blocked; an established session may stay open until it disconnects.")
+    address = ipaddress.ip_address(spec.address)
+    if any(address.version == network.version and address in network for network in LOCAL_NETWORKS):
+        warnings.append(f"{spec.address} is a private address (a local network); make sure it is not a "
+                        "gateway, another administrator or a service this host relies on.")
+    if not active:
+        warnings.append("UFW is inactive: the rule is saved and takes effect when the firewall is enabled.")
     return Decision(True, warnings=tuple(warnings))

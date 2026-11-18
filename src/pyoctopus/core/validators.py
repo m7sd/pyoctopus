@@ -130,6 +130,29 @@ def validate_firewall_source(value: str) -> str:
     return source
 
 
+def validate_block_address(value: str) -> str:
+    """One host address to block (Security, Stage 7.2): canonical IPv4/IPv6, never a network, a wildcard,
+    loopback, the unspecified address, multicast, an IPv4-mapped IPv6 address or a scoped (%eth0) address."""
+    text = str(value).strip()
+    if not text:
+        raise ValidationError("IP address cannot be empty.")
+    if "/" in text:
+        raise ValidationError(f"'{text}' is a network; enter a single IP address.")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        raise ValidationError(f"Invalid IP address '{text}'.") from None
+    if isinstance(address, ipaddress.IPv6Address) and (address.scope_id or address.ipv4_mapped):
+        raise ValidationError(f"'{text}' is a scoped or IPv4-mapped address; enter the plain address.")
+    if address.is_loopback:
+        raise ValidationError(f"{address} is a loopback address (this machine); it cannot be blocked.")
+    if address.is_unspecified:
+        raise ValidationError(f"{address} means every address; it cannot be blocked.")
+    if address.is_multicast:
+        raise ValidationError(f"{address} is a multicast address, not a host.")
+    return str(address)
+
+
 def validate_unit_name(value: str) -> str:
     """Validate a systemd unit name, adding '.service' when no unit type is given."""
     text = str(value).strip()

@@ -30,6 +30,7 @@ from collections.abc import Callable, Sequence
 from pyoctopus.core import ssh_key_helper
 from pyoctopus.core.errors import CommandNotAllowed, ValidationError
 from pyoctopus.core.validators import (
+    validate_block_address,
     validate_firewall_action,
     validate_firewall_source,
     validate_gecos,
@@ -265,10 +266,14 @@ def _exact(value: str, validator) -> None:
 
 def ufw(args: Sequence[str]) -> None:
     """Read-only status shapes; enable/disable; allow|deny|limit PORT/PROTO; allow|deny|limit from SOURCE
-    to any port PORT proto PROTO; --force delete NUMBER. Never reset, default, route, logging, insert,
-    app profiles or any other flag."""
+    to any port PORT proto PROTO; --force delete NUMBER; prepend deny from ADDRESS (Stage 7.2: block one
+    host, first among its address family's rules). Never reset, default, route, logging, insert, other
+    prepend shapes, app profiles or any other flag."""
     args = list(args)
     if tuple(args) in UFW_READ or tuple(args) in UFW_TOGGLE:
+        return
+    if len(args) == 4 and args[:3] == ["prepend", "deny", "from"]:
+        _exact(args[3], validate_block_address)
         return
     if len(args) == 3 and args[:2] == ["--force", "delete"]:
         _exact(args[2], validate_rule_number)

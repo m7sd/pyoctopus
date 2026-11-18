@@ -10,7 +10,8 @@ The ufw and sshd reads need root, so they run only when sudo is already authenti
 prompting) and only on demand: when the view is shown, on 'r', and after a change.
 
 Changes (with sudo): ``ufw --force enable``, ``ufw disable``, ``ufw allow|deny|limit PORT/PROTO``,
-``ufw allow|deny|limit from SOURCE to any port PORT proto PROTO`` and ``ufw --force delete N``.
+``ufw allow|deny|limit from SOURCE to any port PORT proto PROTO``, ``ufw --force delete N`` and, for
+the Security module (Stage 7.2), ``ufw prepend deny from ADDRESS`` to block one host.
 The same plan → confirm → execute pattern as the other modules: ``execute`` re-reads the firewall
 and re-checks the policy (for a deletion: that rule N is still the rule that was confirmed, since
 numbers shift when rules change), runs the command once (never retried), then reads the firewall
@@ -20,6 +21,8 @@ with a firewall_actions row and the state before and after.
 
 from __future__ import annotations
 
+import ipaddress
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -28,6 +31,7 @@ from pyoctopus.core.errors import CommandNotAllowed, ValidationError
 from pyoctopus.core.results import ActionResult, Outcome
 from pyoctopus.core.runner import Runner
 from pyoctopus.core.validators import (
+    validate_block_address,
     validate_firewall_action,
     validate_firewall_source,
     validate_port,
@@ -39,9 +43,11 @@ from pyoctopus.services.account_policy import Decision
 from pyoctopus.services.audit import AuditService
 from pyoctopus.services.firewall_policy import (
     DEFAULT_SSH_PORTS,
+    BlockSpec,
     Rule,
     RuleSpec,
     check_add,
+    check_block,
     check_delete,
     check_disable,
     check_enable,
@@ -49,12 +55,13 @@ from pyoctopus.services.firewall_policy import (
     parse_show_added,
     parse_ssh_ports,
     parse_status,
+    ssh_client_addresses,
 )
 
 UFW_DEFAULTS = Path("/etc/default/ufw")
 SUDO_NEEDED = "The firewall needs sudo authentication: press 'a' to authenticate, then try again."
 SSHD_PORTS = ("sshd", "-T", "-C", "user=root,host=localhost,addr=127.0.0.1")
-ACTIONS = ("enable", "disable", "rule_add", "rule_delete")
+ACTIONS = ("enable", "disable", "rule_add", "rule_delete", "block_ip")
 
 
 @dataclass(frozen=True)
@@ -79,12 +86,14 @@ class FirewallSnapshot:
 
 @dataclass(frozen=True)
 class FirewallPlan:
-    action: str                                # enable | disable | rule_add | rule_delete
+    action: str                                # enable | disable | rule_add | rule_delete | block_ip
     spec: RuleSpec | None = None               # rule_add
     number: int | None = None                  # rule_delete
     rule_text: str | None = None               # rule_delete: the rule the operator confirmed
     before: FirewallSnapshot = FirewallSnapshot()
     warnings: tuple[str, ...] = ()
+    block: BlockSpec | None = None             # block_ip
+    protected: tuple[str, ...] = ()            # block_ip: this session's SSH client address(es)
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
@@ -93,6 +102,8 @@ class FirewallPlan:
             raise ValueError("A rule is required for, and only for, 'rule_add'.")
         if (self.number is not None) != (self.action == "rule_delete"):
             raise ValueError("A rule number is required for, and only for, 'rule_delete'.")
+        if (self.block is not None) != (self.action == "block_ip"):
+            raise ValueError("An address is required for, and only for, 'block_ip'.")
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -102,6 +113,8 @@ class FirewallPlan:
             return ("ufw", "disable")
         if self.action == "rule_add":
             return self.spec.argv
+        if self.action == "block_ip":
+            return self.block.argv
         return ("ufw", "--force", "delete", str(self.number))
 
     @property
@@ -114,6 +127,8 @@ class FirewallPlan:
             return self.spec.text
         if self.action == "rule_delete":
             return f"rule {self.number}: {self.rule_text}"
+        if self.action == "block_ip":
+            return self.block.text
         return "ufw"
 
 
@@ -133,13 +148,17 @@ def parse_rule_spec(action: str, port: str, proto: str, source: str = "") -> Rul
 class FirewallAdmin:
     def __init__(self, runner: Runner, audit: AuditService, actions: FirewallActionRepository, *,
                  sudo_available: Callable[[], bool], defaults_path: Path = UFW_DEFAULTS,
-                 on_change: Callable[[], None] = lambda: None) -> None:
+                 on_change: Callable[[], None] = lambda: None,
+                 ssh_clients: Callable[[], tuple[str, ...]] = lambda: ssh_client_addresses(os.environ),
+                 logged_in_from: Callable[[str], tuple[str, ...]] = lambda address: ()) -> None:
         self.runner = runner
         self.audit = audit
         self.actions = actions
         self.sudo_available = sudo_available
         self.defaults_path = defaults_path
         self.on_change = on_change              # e.g. invalidate the dashboard's cached live state
+        self.ssh_clients = ssh_clients          # this session's SSH client address(es): never blocked
+        self.logged_in_from = logged_in_from    # address -> users logged in from it (a warning)
 
     # ---- reading
 
@@ -221,6 +240,22 @@ class FirewallAdmin:
         return self._decide(FirewallPlan("rule_delete", number=number, rule_text=rule.text if rule else None,
                                          before=snap))
 
+    def plan_block_ip(self, ip: str, *, active_ssh_client_ip: str | None = None) -> FirewallPlanOutcome:
+        """Block one host: ``ufw prepend deny from ADDRESS``. ``active_ssh_client_ip`` adds an address to
+        protect besides the one detected from SSH_CONNECTION / SSH_CLIENT."""
+        try:
+            address = validate_block_address(ip)
+        except ValidationError as exc:
+            return FirewallPlanOutcome(None, Decision.refuse(str(exc)))
+        protected = list(self.ssh_clients())
+        if active_ssh_client_ip:
+            protected += ssh_client_addresses({"SSH_CLIENT": active_ssh_client_ip})
+        snap = self._start()
+        if isinstance(snap, Decision):
+            return FirewallPlanOutcome(None, snap)
+        return self._decide(FirewallPlan("block_ip", block=BlockSpec(address), protected=tuple(protected),
+                                         before=snap))
+
     def decision(self, plan: FirewallPlan, snap: FirewallSnapshot) -> Decision:
         if snap.active is None:
             return Decision.refuse(f"The firewall state could not be read: {snap.error}")
@@ -231,6 +266,11 @@ class FirewallAdmin:
             return check_disable(snap.active)
         if plan.action == "rule_add":
             return check_add(plan.spec, list(snap.rules), ports)
+        if plan.action == "block_ip":
+            return check_block(plan.block, list(snap.rules), active=snap.active,
+                               protected=plan.protected + tuple(self.ssh_clients()),
+                               ipv6_enabled=snap.defaults.get("ipv6") != "no",
+                               logged_in=self.logged_in_from(plan.block.address))
         rule = snap.rule(plan.number)
         if rule is not None and plan.rule_text is not None and rule.text != plan.rule_text:
             return Decision.refuse(f"Rule {plan.number} has changed since it was shown (now '{rule.text}'); "
@@ -247,6 +287,10 @@ class FirewallAdmin:
 
     def _record_action(self, audit_id: int, plan: FirewallPlan) -> None:
         spec = plan.spec
+        if plan.block is not None:
+            self.actions.add(audit_id=audit_id, operation="deny", direction="in", protocol="any",
+                             source=plan.block.address, rule_text=plan.block.text)
+            return
         operation = {"enable": "enable", "disable": "disable", "rule_delete": "delete"}.get(plan.action)
         self.actions.add(audit_id=audit_id, operation=operation or spec.action, direction="in" if spec else None,
                          port=spec.port if spec else None, protocol=spec.proto if spec else None,
@@ -305,6 +349,8 @@ class FirewallAdmin:
             return after.active is False
         if plan.action == "rule_add":
             return any(r.key() == plan.spec.key() for r in after.rules)
+        if plan.action == "block_ip":
+            return any(plan.block.blocked_by(r) for r in after.rules)
         count = sum(1 for r in before.rules if r.text == plan.rule_text)
         return sum(1 for r in after.rules if r.text == plan.rule_text) < count
 
@@ -319,6 +365,19 @@ class FirewallAdmin:
         if not ok:
             return "The firewall is unchanged. Nothing was retried."
         return None
+
+
+def users_logged_in_from(sessions, address: str) -> tuple[str, ...]:
+    """Users with a login session whose remote host is ``address`` (from SystemMonitor.sessions())."""
+    users = set()
+    for session in sessions.sessions:
+        try:
+            host = str(ipaddress.ip_address((session.host or "").split("%")[0]))
+        except ValueError:
+            continue
+        if host == address:
+            users.add(session.user or "?")
+    return tuple(sorted(users))
 
 
 def _failure(command: str, result) -> str:

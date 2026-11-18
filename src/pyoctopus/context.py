@@ -66,6 +66,8 @@ class AppContext:
 
     def attach_firewall_admin(self, **overrides) -> FirewallAdmin:
         from pyoctopus.db.repositories import FirewallActionRepository
+        from pyoctopus.services.firewall_admin import users_logged_in_from
+        overrides.setdefault("logged_in_from", lambda address: users_logged_in_from(self.monitor.sessions(), address))
         self.firewall_admin = FirewallAdmin(self.runner, self.audit, FirewallActionRepository(self.db),
                                             sudo_available=lambda: self.sudo_available,
                                             on_change=self.firewall.invalidate, **overrides)

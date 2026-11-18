@@ -201,3 +201,47 @@ def test_runner_refuses_journal_maintenance_before_starting_anything():
         with pytest.raises(CommandNotAllowed):
             runner.run(argv, privileged=True)
     assert calls == []
+
+
+# ---- ufw prepend deny from ADDRESS (Stage 7.2): block one host, first among its family's rules
+
+UFW_BLOCK_ALLOWED = [["prepend", "deny", "from", "203.0.113.9"], ["prepend", "deny", "from", "2001:db8::7"],
+                     ["prepend", "deny", "from", "10.1.2.3"]]
+UFW_BLOCK_REFUSED = [
+    ["insert", "1", "deny", "from", "203.0.113.9"], ["insert", "0", "deny", "from", "203.0.113.9"],
+    ["insert", "2", "deny", "from", "203.0.113.9"], ["deny", "from", "203.0.113.9"],
+    ["prepend", "allow", "from", "203.0.113.9"], ["prepend", "limit", "from", "203.0.113.9"],
+    ["prepend", "reject", "from", "203.0.113.9"], ["prepend", "deny", "203.0.113.9"],
+    ["prepend", "deny", "from", "203.0.113.0/24"], ["prepend", "deny", "from", "203.0.113.9/32"],
+    ["prepend", "deny", "from", "0.0.0.0/0"], ["prepend", "deny", "from", "::/0"],
+    ["prepend", "deny", "from", "any"], ["prepend", "deny", "from", "0.0.0.0"], ["prepend", "deny", "from", "::"],
+    ["prepend", "deny", "from", "127.0.0.1"], ["prepend", "deny", "from", "::1"],
+    ["prepend", "deny", "from", "2001:DB8::7"], ["prepend", "deny", "from", "2001:db8:0::7"],
+    ["prepend", "deny", "from", " 203.0.113.9"], ["prepend", "deny", "from", "::ffff:203.0.113.9"],
+    ["prepend", "deny", "from", "203.0.113.9", "to", "any", "port", "22"],
+    ["prepend", "deny", "from", "203.0.113.9", "to", "any"], ["prepend", "deny", "in", "from", "203.0.113.9"],
+    ["prepend", "deny", "from", "203.0.113.9;reboot"], ["prepend", "deny", "from", "-v"],
+    ["prepend", "deny", "from"], ["prepend"], ["--dry-run", "prepend", "deny", "from", "203.0.113.9"],
+]
+
+
+@pytest.mark.parametrize("args", UFW_BLOCK_ALLOWED, ids=lambda a: " ".join(a))
+def test_allowed_ufw_block_shapes(args):
+    ufw(args)
+
+
+@pytest.mark.parametrize("args", UFW_BLOCK_REFUSED, ids=lambda a: " ".join(a)[:50])
+def test_refused_ufw_block_shapes(args):
+    with pytest.raises(CommandNotAllowed):
+        ufw(args)
+
+
+def test_runner_refuses_a_bad_block_before_starting_anything():
+    calls = []
+    runner = make_runner(calls)
+    assert runner.build_argv(["ufw", "prepend", "deny", "from", "203.0.113.9"], True) == [
+        "sudo", "-n", "--", "ufw", "prepend", "deny", "from", "203.0.113.9"]
+    for address in ("127.0.0.1", "0.0.0.0/0", "10.0.0.0/8"):
+        with pytest.raises(CommandNotAllowed):
+            runner.run(["ufw", "prepend", "deny", "from", address], privileged=True)
+    assert calls == []

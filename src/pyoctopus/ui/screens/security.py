@@ -1,11 +1,17 @@
-"""Security (module 6), Stage 7.1: security posture scan and SSH login monitoring.
+"""Security (module 6): security posture scan and SSH login monitoring (Stage 7.1), and blocking an
+offending address through the firewall (Stage 7.2).
 
 The scan is read-only (see services/security_audit.py). It runs when the view is first shown, on 'r'
 and after sudo authentication, never on a timer: each scan is audited, and with sudo it runs
 'sshd -T', 'ufw status' and possibly 'journalctl', each of which sudo logs.
 
 Keys: '/' filter, Enter details of the selected finding (risk, current vs recommended value,
-remediation), 'r' re-scan.
+remediation), 'b' block an IP address, 'r' re-scan.
+
+Blocking uses the Firewall module's pipeline (FirewallAdmin.plan_block_ip → ConfirmDialog with the exact
+``sudo -n -- ufw prepend deny from ADDRESS`` → execute → verify, audited as firewall.block_ip). With
+one offending address on the selected row it is planned directly; otherwise a prompt asks for the
+address, pre-filled with the first offending one.
 """
 
 from __future__ import annotations
@@ -17,15 +23,24 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Label, Static
 from textual.widgets.data_table import CellDoesNotExist
+from textual.worker import Worker, WorkerState
 
 from pyoctopus.context import AppContext
+from pyoctopus.core.errors import DatabaseError
+from pyoctopus.core.results import ActionResult
+from pyoctopus.core.validators import validate_block_address
+from pyoctopus.services.firewall_admin import FirewallPlan, FirewallPlanOutcome
 from pyoctopus.services.security_audit import Finding, ScanResult, matches
 from pyoctopus.ui import format as fmt
+from pyoctopus.ui.errors import notify_result
 from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.ui.screens.monitoring import LiveTable
+from pyoctopus.ui.widgets.dialogs import ConfirmDialog, InputDialog
 
 COLUMNS = ("Severity", "Category", "Check", "Status / value")
-HINT = "/ filter  ⏎ details  r re-scan"
+HINT = "/ filter  ⏎ details  b block IP  r re-scan"
+BLOCK_GROUP = "security-block"
+BLOCK_SUDO = "Blocking an address needs sudo authentication: press 'a', then 'b' again."
 SEVERITY_STYLE = {"FAIL": "bold red", "WARN": "yellow", "INFO": "cyan", "PASS": "green"}
 
 
@@ -38,6 +53,7 @@ class SecurityView(LiveRefresh, Vertical):
         Binding("slash", "filter", "Filter", key_display="/"),
         Binding("escape", "leave_filter", "List"),
         Binding("r", "rescan", "Re-scan", show=False),       # in the hint line (80 columns)
+        Binding("b", "block_ip", "Block IP", show=False),
     ]
     initial_focus = "#security-table"          # not the filter: it would take number keys as text
 
@@ -46,6 +62,8 @@ class SecurityView(LiveRefresh, Vertical):
         self.ctx = ctx
         self.result: ScanResult | None = None
         self._stale = False                     # set after sudo authentication: re-scan when next shown
+        self._busy = False                      # a block is being planned, confirmed or executed
+        self._continuations: dict[Worker, object] = {}
 
     def compose(self) -> ComposeResult:
         yield Static("Security", classes="module-title")
@@ -151,6 +169,94 @@ class SecurityView(LiveRefresh, Vertical):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self.app.push_screen(FindingDetailsScreen(self.finding(str(event.row_key.value))))
 
+    # ---- blocking an address (Stage 7.2): plan in a thread → confirm → execute in a thread → re-scan
+
+    def action_block_ip(self) -> None:
+        if self._busy:
+            self.app.notify("A block is already in progress.", severity="warning")
+            return
+        if not self.ctx.sudo_available:
+            # 'b' has no other meaning, so it explains instead of doing nothing (cf. 'a' in the Firewall view).
+            self.app.notify(BLOCK_SUDO, title="sudo needed", severity="warning")
+            return
+        key = _selected_key(self.query_one("#security-table", DataTable))
+        ips = self.finding(key).source_ips if key is not None else ()
+        if len(ips) == 1:
+            self._plan(ips[0])
+            return
+        if ips:
+            listed = ", ".join(ips[:6]) + (f" (+{len(ips) - 6} more)" if len(ips) > 6 else "")
+            prompt = f"Offending addresses in this finding: {listed}.\nBlock which one?"
+        else:
+            prompt = "Address to block (one IPv4 or IPv6 host):"
+        prompt += "\nEvery incoming connection from it is denied, ahead of all other rules."
+        dialog = InputDialog("Block an IP address", prompt, placeholder="e.g. 203.0.113.9",
+                             validator=validate_block_address, value=ips[0] if ips else "")
+        self.app.push_screen(dialog, self._address_entered)
+
+    def _address_entered(self, address: str | None) -> None:
+        if address:                              # None: closed, nothing planned and nothing to audit
+            self._plan(address)
+
+    def _plan(self, address: str) -> None:
+        admin = self.ctx.firewall_admin
+        self._in_worker(lambda: admin.plan_block_ip(address), self._plan_ready)
+
+    def _in_worker(self, work, then) -> None:
+        self._busy = True
+        worker = self.run_worker(work, name=BLOCK_GROUP, group=BLOCK_GROUP, thread=True, exit_on_error=False)
+        self._continuations[worker] = then
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.worker.group != BLOCK_GROUP:
+            super().on_worker_state_changed(event)
+            return
+        if event.state is WorkerState.SUCCESS:
+            self._continuations.pop(event.worker)(event.worker.result)
+        elif event.state in (WorkerState.ERROR, WorkerState.CANCELLED):
+            self._continuations.pop(event.worker, None)
+            self._busy = False
+            self.app.notify(f"Blocking stopped unexpectedly: {event.worker.error}. Check the audit log and the "
+                            "Firewall module (5).", severity="error", markup=False)
+
+    def _plan_ready(self, outcome: FirewallPlanOutcome) -> None:
+        plan = outcome.plan
+        if plan is None:
+            self._busy = False
+            self.app.notify("; ".join(outcome.decision.reasons), title="Not allowed", severity="error",
+                            markup=False)
+            return
+        state = "active" if plan.before.active else "inactive"
+        lines = [f"Block {plan.block.address}? Every incoming connection from it will be denied.",
+                 f"The firewall is {state}.", "", *plan.warnings]
+        command = list(plan.argv) if self.ctx.runner.is_root else ["sudo", "-n", "--", *plan.argv]
+        danger = any(w.startswith("Logged in") or "private address" in w for w in plan.warnings)
+        dialog = ConfirmDialog("Block IP address", "\n".join(lines), command=command, confirm_label="Block",
+                               danger=danger)
+        self.app.push_screen(dialog, lambda ok: self._confirmed(plan, ok))
+
+    def _confirmed(self, plan: FirewallPlan, ok: bool | None) -> None:
+        admin = self.ctx.firewall_admin
+        if not ok:
+            self._busy = False
+            try:
+                admin.record_cancelled(plan)
+                self.app.notify(f"Blocking {plan.block.address} cancelled; nothing was run.")
+            except DatabaseError as exc:
+                self.app.notify(f"Cancelled; nothing was run. The cancellation could not be audited: {exc}",
+                                severity="error", markup=False)
+            return
+        self._in_worker(lambda: admin.execute(plan), self._blocked)
+
+    def _blocked(self, result: ActionResult) -> None:
+        self._busy = False
+        if result.ok and "verification found" in result.message:
+            self.app.notify(result.message, title="Done, with warnings", severity="warning", markup=False)
+        else:
+            notify_result(self.app, result)
+        if result.ok:
+            self.refresh_now()                   # re-scan: the firewall findings reflect the new rule
+
 
 class FindingDetailsScreen(ModalScreen[None]):
     BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
@@ -172,7 +278,12 @@ class FindingDetailsScreen(ModalScreen[None]):
             text.append_text(fmt.plain(f.remediation, "yellow"))
         else:
             text.append("Nothing to do." if f.severity == "PASS" else "-", "dim")
-        text.append("\n\nPyOctopus does not apply this change: review it, then run it yourself.", "dim")
+        if f.source_ips:
+            listed = ", ".join(f.source_ips[:10]) + (f" (+{len(f.source_ips) - 10} more)" if len(f.source_ips) > 10
+                                                    else "")
+            text.append("\n\nSource addresses: ", "bold").append_text(fmt.plain(listed))
+            text.append("\nClose this, then press 'b' to block one (needs sudo; asks first).", "dim")
+        text.append("\n\nPyOctopus does not apply the remediation: review it, then run it yourself.", "dim")
         with Vertical(classes="dialog help-dialog"):
             yield Label(fmt.sanitize(f"Security check: {f.check}"), classes="dialog-title", markup=False)
             with VerticalScroll(id="sec-details-body"):

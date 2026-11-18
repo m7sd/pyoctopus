@@ -163,7 +163,10 @@ def test_full_scan_of_the_fake_host(fake_runner, audit, db, account_files, ufw_c
     assert found["ssh.permit_root_login"].value == "yes [sshd_config]"
     assert found["ssh.password_authentication"].severity == "PASS"          # the drop-in comes first
     assert found["ssh.brute_force"].value == "203.0.113.9 (6 in 10 min)"
-    assert "sudo ufw insert 1 deny from 203.0.113.9" in found["ssh.brute_force"].remediation
+    assert "sudo ufw prepend deny from 203.0.113.9" in found["ssh.brute_force"].remediation
+    assert found["ssh.brute_force"].source_ips == ("203.0.113.9",)
+    assert found["ssh.failed_logins"].source_ips == ("203.0.113.9", "198.51.100.7")       # most failures first
+    assert all(f.source_ips == () for f in result.findings if not f.id.startswith("ssh."))
     assert found["net.sensitive"].value == "MySQL 3306/tcp" and found["net.sensitive"].severity == "WARN"
     assert found["net.listeners"].value == "22/tcp, 80/tcp, 3306/tcp, 68/udp"
     assert found["net.firewall"].severity == "INFO" and "enabled at boot" in found["net.firewall"].value
@@ -324,7 +327,7 @@ def test_login_after_a_burst_is_a_possible_compromise(scan, db):
     found = scan(**{"var/log/auth.log": log})
     brute = found["ssh.brute_force"]
     assert brute.severity == "FAIL" and "SUCCEEDED from 203.0.113.5 (users: alice)" in brute.rationale
-    assert "change its password" in brute.remediation
+    assert "change its password" in brute.remediation and brute.source_ips == ("203.0.113.5",)
     (event,) = SecurityEventRepository(db).recent()
     assert (event["event_type"], event["severity"]) == ("ssh_bruteforce_login", "critical")
 
@@ -479,3 +482,12 @@ def test_a_scan_that_fails_part_way_is_audited_as_an_error(fake_runner, audit, d
         scanner.scan()
     (entry,) = audit.recent(module="security")
     assert entry["outcome"] == "error" and "ZeroDivisionError" in entry["message"] and scanner.last is None
+
+
+def test_compromised_sources_come_first(scan):
+    def burst(ip, start):
+        return [f"{iso(start - i)} h sshd[1]: Failed password for root from {ip} port {i} ssh2" for i in range(5)]
+    log = "\n".join([*burst("198.51.100.1", 40), *burst("203.0.113.5", 30),
+                     f"{iso(20)} h sshd[1]: Accepted password for root from 203.0.113.5 port 7 ssh2"])
+    brute = scan(**{"var/log/auth.log": log})["ssh.brute_force"]
+    assert brute.source_ips == ("203.0.113.5", "198.51.100.1") and "prepend deny from 203.0.113.5" in brute.remediation

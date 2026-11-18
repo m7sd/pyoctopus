@@ -78,7 +78,7 @@ async def test_details_show_risk_values_and_remediation(app_context):
         text = str(dialog.query_one("#sec-details-text", Static).render())
         assert "Severity: FAIL" in text and "Current: yes [sshd_config]" in text and "Recommended: no" in text
         assert "Why it matters" in text and "sudo sshd -t && sudo systemctl reload ssh" in text
-        assert "PyOctopus does not apply this change" in text
+        assert "PyOctopus does not apply the remediation" in text
         await pilot.press("escape")
         await wait_until(pilot, lambda: not isinstance(app.screen, FindingDetailsScreen))
         table = app.query_one("#security-table", DataTable)
@@ -211,7 +211,7 @@ async def test_fits_small_and_medium_terminals(app_context, size):
 
 async def test_help_lists_the_security_keys(app_context):
     section = dict(SHORTCUTS)["Security"]
-    assert [key for key, _ in section] == ["/", "Enter", "r"]
+    assert [key for key, _ in section] == ["/", "Enter", "b", "r"]
     app = PyOctopusApp(app_context)
     async with app.run_test(size=SIZE) as pilot:
         await open_security(pilot, app)
@@ -227,3 +227,272 @@ async def test_typing_in_the_filter_before_the_first_scan_is_harmless(app_contex
     async with app.run_test(size=SIZE) as pilot:
         await pilot.press("6", "slash", "x")
         assert app.query_one("#sec-filter", Input).value == "x" and rows(app) == [] and started
+
+
+# ---- Stage 7.2: blocking an offending address with 'b' (ufw goes to ufw_sim only)
+
+from pyoctopus.core.errors import DatabaseError  # noqa: E402
+from pyoctopus.ui.screens.security import BLOCK_SUDO  # noqa: E402
+from pyoctopus.ui.widgets.dialogs import ConfirmDialog, InputDialog  # noqa: E402
+
+
+def dialog_text(app):
+    return " ".join(str(w.render()) for w in app.screen.query(Static))
+
+
+def messages(app):
+    return [n.message for n in app._notifications]
+
+
+async def open_with_sudo(pilot, app, app_context):
+    app_context.set_sudo_cached(True)
+    return await open_security(pilot, app)
+
+
+async def select_finding(pilot, app, finding_id):
+    table = app.query_one("#security-table", DataTable)
+    table.focus()
+    table.move_cursor(row=table.get_row_index(finding_id))
+    await pilot.pause()
+
+
+def blocks(app_context):
+    return [e for e in app_context.audit.recent(module="firewall") if e["action"] == "firewall.block_ip"]
+
+
+async def test_b_before_sudo_explains_and_does_nothing(app_context, ufw_sim, fake_runner):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await open_security(pilot, app)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")
+        await wait_until(pilot, lambda: BLOCK_SUDO in messages(app))
+        assert not isinstance(app.screen, (InputDialog, ConfirmDialog)) and ufw_sim["changes"] == []
+        assert not [c for c in fake_runner.calls if c[0][0] == "ufw"] and blocks(app_context) == []
+        assert "b block IP" in "\n".join(screen_lines(app))
+
+
+async def test_block_the_brute_force_source(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        view = await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")                                         # one offender: straight to the plan
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        text = dialog_text(app)
+        assert "Block 203.0.113.9?" in text and "The firewall is active." in text
+        assert "Command: sudo -n -- ufw prepend deny from 203.0.113.9" in text and "first among the IPv4" in text
+        assert app.focused.id == "cancel" and ufw_sim["changes"] == []
+        scans_before = len(scans(app_context))
+        await pilot.press("y")
+        await wait_until(pilot, lambda: not view._busy and ufw_sim["changes"])
+        assert ufw_sim["changes"] == [("prepend", "deny", "from", "203.0.113.9")]
+        await wait_until(pilot, lambda: any("firewall.block_ip deny from 203.0.113.9: done." in m
+                                            for m in messages(app)))
+        await wait_until(pilot, lambda: len(scans(app_context)) == scans_before + 1 and not view._refresh_busy)
+        (entry,) = blocks(app_context)
+        assert entry["outcome"] == "success" and entry["target"] == "deny from 203.0.113.9"
+        assert app_context.firewall_admin.snapshot().rules[0].text == "Anywhere DENY IN 203.0.113.9"
+        await pilot.press("b")                                         # again: refused as a duplicate
+        await wait_until(pilot, lambda: any("already blocked" in m for m in messages(app)))
+        assert len(ufw_sim["changes"]) == 1
+
+
+async def test_cancelling_a_block_is_audited(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        view = await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        await pilot.press("n")
+        await wait_until(pilot, lambda: not view._busy)
+        (entry,) = blocks(app_context)
+        assert entry["outcome"] == "cancelled" and ufw_sim["changes"] == []
+        assert "Blocking 203.0.113.9 cancelled; nothing was run." in messages(app)
+
+
+async def test_cancel_audit_failure_is_reported(app_context, ufw_sim, monkeypatch):
+    def broken(plan):
+        raise DatabaseError("database is locked")
+    monkeypatch.setattr(app_context.firewall_admin, "record_cancelled", broken)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        await pilot.press("n")
+        await wait_until(pilot, lambda: any("could not be audited: database is locked" in m for m in messages(app)))
+
+
+async def test_several_offenders_prefill_the_prompt(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        view = await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.failed_logins")           # 203.0.113.9 and 198.51.100.7
+        await pilot.press("b")
+        dialog = await wait_for_screen(pilot, app, InputDialog)
+        value = dialog.query_one("#value", Input)
+        assert value.value == "203.0.113.9" and "203.0.113.9, 198.51.100.7" in dialog_text(app)
+        value.value = "198.51.100.7"
+        await pilot.press("enter")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        assert "ufw prepend deny from 198.51.100.7" in dialog_text(app)
+        await pilot.press("y")
+        await wait_until(pilot, lambda: not view._busy and ufw_sim["changes"])
+        assert ufw_sim["changes"] == [("prepend", "deny", "from", "198.51.100.7")]
+
+
+async def test_a_row_without_offenders_asks_for_an_address(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "kernel.net.ipv4.ip_forward")
+        await pilot.press("b")
+        dialog = await wait_for_screen(pilot, app, InputDialog)
+        assert dialog.query_one("#value", Input).value == "" and "Address to block" in dialog_text(app)
+        for bad, reason in (("10.0.0.0/8", "is a network"), ("127.0.0.1", "loopback"), ("nope", "Invalid IP")):
+            dialog.query_one("#value", Input).value = bad
+            await pilot.press("enter")
+            assert isinstance(app.screen, InputDialog) and reason in str(dialog.query_one("#error").render())
+        await pilot.press("escape")                                      # closed: nothing planned or audited
+        await wait_until(pilot, lambda: not isinstance(app.screen, InputDialog))
+        assert ufw_sim["changes"] == [] and blocks(app_context) == []
+
+
+async def test_an_empty_table_asks_for_an_address(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        app.query_one("#sec-filter", Input).value = "no such finding"
+        await pilot.pause()
+        app.query_one("#security-table", DataTable).focus()
+        await pilot.press("b")
+        dialog = await wait_for_screen(pilot, app, InputDialog)
+        dialog.query_one("#value", Input).value = "2001:DB8::7"
+        await pilot.press("enter")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        assert "ufw prepend deny from 2001:db8::7" in dialog_text(app)          # canonical form
+
+
+async def test_own_ssh_connection_is_refused(app_context, ufw_sim):
+    app_context.firewall_admin.ssh_clients = lambda: ("203.0.113.9",)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        view = await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")
+        await wait_until(pilot, lambda: any("your own SSH connection" in m for m in messages(app)))
+        assert not view._busy and not isinstance(app.screen, ConfirmDialog) and ufw_sim["changes"] == []
+
+
+async def test_logged_in_user_makes_the_dialog_a_warning(app_context, ufw_sim):
+    app_context.firewall_admin.logged_in_from = lambda address: ("alice",)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")
+        dialog = await wait_for_screen(pilot, app, ConfirmDialog)
+        assert "Logged in from 203.0.113.9 now: alice" in dialog_text(app)
+        assert dialog.query_one("#confirm").variant == "error"
+
+
+async def test_failed_and_unverified_blocks(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        view = await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        ufw_sim["fail"]["prepend"] = (1, "ERROR: Could not update running firewall")
+        scans_before = len(scans(app_context))
+        await pilot.press("b")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        await pilot.press("y")
+        await wait_until(pilot, lambda: any("Could not update running firewall" in m for m in messages(app)))
+        assert not view._busy and len(scans(app_context)) == scans_before        # nothing changed: no re-scan
+        ufw_sim["fail"] = {}
+        ufw_sim["no_effect"] = {"prepend"}
+        await pilot.press("b")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        await pilot.press("y")
+        await wait_until(pilot, lambda: any("did not take effect" in m for m in messages(app)))
+        assert [n.title for n in app._notifications if "did not take effect" in n.message] == ["Done, with warnings"]
+
+
+async def test_busy_and_crashing_block(app_context, ufw_sim, monkeypatch):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        view = await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        view._busy = True
+        await pilot.press("b")
+        await wait_until(pilot, lambda: "A block is already in progress." in messages(app))
+        view._busy = False
+
+        def crash(address):
+            raise RuntimeError("worker died")
+        monkeypatch.setattr(app_context.firewall_admin, "plan_block_ip", crash)
+        await pilot.press("b")
+        await wait_until(pilot, lambda: any("Blocking stopped unexpectedly: worker died" in m for m in messages(app)))
+        assert not view._busy and ufw_sim["changes"] == []
+
+
+async def test_details_list_the_source_addresses(app_context):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        await open_security(pilot, app)
+        await select_finding(pilot, app, "ssh.failed_logins")
+        await pilot.press("enter")
+        dialog = await wait_for_screen(pilot, app, FindingDetailsScreen)
+        text = str(dialog.query_one("#sec-details-text", Static).render())
+        assert "Source addresses: 203.0.113.9, 198.51.100.7" in text and "press 'b' to block" in text
+
+
+async def test_details_cap_a_long_address_list(app_context, security_root):
+    from tests.conftest import SECURITY_NOW, make_security_root
+    import datetime as dt
+    lines = [f"{(SECURITY_NOW - dt.timedelta(minutes=5)).isoformat()} h sshd[1]: Failed password for root from "
+             f"192.0.2.{i} port {i} ssh2" for i in range(1, 13)]
+    make_security_root(security_root, **{"var/log/auth.log": "\n".join(lines)})
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.failed_logins")
+        await pilot.press("enter")
+        dialog = await wait_for_screen(pilot, app, FindingDetailsScreen)
+        assert "(+2 more)" in str(dialog.query_one("#sec-details-text", Static).render())
+        await pilot.press("escape")
+        await wait_until(pilot, lambda: not isinstance(app.screen, FindingDetailsScreen))
+        await pilot.press("b")
+        await wait_for_screen(pilot, app, InputDialog)
+        assert "(+6 more)" in dialog_text(app)
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+async def test_block_dialogs_fit(app_context, ufw_sim, size):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=size) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        assert HINT in "\n".join(screen_lines(app)) and len(HINT) < 50
+        await select_finding(pilot, app, "ssh.failed_logins")
+        await pilot.press("b")
+        await wait_for_screen(pilot, app, InputDialog)
+        lines = screen_lines(app)
+        assert len(lines) == size[1] and all(len(line) <= size[0] for line in lines)
+        assert "OK" in "\n".join(lines) and "Cancel" in "\n".join(lines)
+        await pilot.press("enter")
+        await wait_for_screen(pilot, app, ConfirmDialog)
+        text = "\n".join(screen_lines(app))
+        assert "ufw prepend deny from 203.0.113.9" in text and "Block" in text and "Cancel" in text
+        await pilot.press("n")
+
+
+async def test_an_ordinary_block_is_not_styled_as_dangerous(app_context, ufw_sim):
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        await open_with_sudo(pilot, app, app_context)
+        await select_finding(pilot, app, "ssh.brute_force")
+        await pilot.press("b")
+        dialog = await wait_for_screen(pilot, app, ConfirmDialog)
+        assert dialog.query_one("#confirm").variant == "primary"

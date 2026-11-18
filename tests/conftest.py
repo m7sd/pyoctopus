@@ -494,8 +494,9 @@ def ufw_sim(fake_runner: FakeRunner) -> dict:
 
     state["rules"]: logical rules {"action", "to", "source", "families"} in creation order; numbered output
     lists the IPv4 rows first, then IPv6, like ufw. state["active"]; state["sshd"]: "port 22\n" or None
-    (not installed); state["fail"][verb] = (code, stderr) with verb in enable/disable/add/delete;
-    state["no_effect"] = {verbs}. Nothing reaches the real firewall.
+    (not installed); state["fail"][verb] = (code, stderr) with verb in enable/disable/add/delete/prepend;
+    state["no_effect"] = {verbs}. 'prepend deny from ADDRESS' puts the rule first among its family's rows,
+    like ufw. Nothing reaches the real firewall.
     """
     def rule(action, to, source="Anywhere", families=("v4", "v6")):
         return {"action": action, "to": to, "source": source, "families": list(families)}
@@ -547,12 +548,15 @@ def ufw_sim(fake_runner: FakeRunner) -> dict:
             lines = ["Added user rules (see 'ufw status' for running firewall):"]
             for r in state["rules"]:
                 port, _, proto = r["to"].partition("/")
-                if r["source"] == "Anywhere":
+                if r["to"] == "Anywhere":
+                    lines.append(f"ufw {r['action'].lower()} from {r['source']}")
+                elif r["source"] == "Anywhere":
                     lines.append(f"ufw {r['action'].lower()} {r['to']}")
                 else:
                     lines.append(f"ufw {r['action'].lower()} from {r['source']} to any port {port} proto {proto}")
             return result(argv, "\n".join(lines if len(lines) > 1 else lines + ["(None)"]) + "\n")
-        verb = {"--force": "enable" if args[-1] == "enable" else "delete", "disable": "disable"}.get(args[0], "add")
+        verb = {"--force": "enable" if args[-1] == "enable" else "delete", "disable": "disable",
+                "prepend": "prepend"}.get(args[0], "add")
         state["changes"].append(tuple(args))
         if verb in state["fail"]:
             code, err = state["fail"][verb]
@@ -565,6 +569,9 @@ def ufw_sim(fake_runner: FakeRunner) -> dict:
         if verb == "disable":
             state["active"] = False
             return result(argv, "Firewall stopped and disabled on system startup\n")
+        if verb == "prepend":                   # first of its family: rows() lists each family in list order
+            state["rules"].insert(0, rule("DENY", "Anywhere", args[3], ("v6",) if ":" in args[3] else ("v4",)))
+            return result(argv, "Rule inserted (v6)\n" if ":" in args[3] else "Rule inserted\n")
         if verb == "delete":
             r, family, _to, _src = rows()[int(args[2]) - 1]
             r["families"].remove(family)
@@ -610,7 +617,8 @@ def app_context(settings: Settings, db: Database, audit: AuditService, fake_runn
     ctx.attach_service_admin()
     defaults = tmp_path / "fake-default-ufw"
     defaults.write_text('DEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\nDEFAULT_FORWARD_POLICY="DROP"\n')
-    ctx.attach_firewall_admin(defaults_path=defaults)
+    # No SSH client by default, whatever the environment the tests run in (tests set it explicitly).
+    ctx.attach_firewall_admin(defaults_path=defaults, ssh_clients=lambda: ())
     ctx.attach_security_scanner(root=security_root, owner_uid=os.getuid(), now=lambda: SECURITY_NOW)
     return ctx
 

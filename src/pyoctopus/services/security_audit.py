@@ -90,6 +90,8 @@ class Finding:
     expected: str
     rationale: str
     remediation: str = ""
+    # Offending source addresses (canonical IPs), most relevant first, for blocking them (Stage 7.2).
+    source_ips: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -405,12 +407,12 @@ class SecurityScanner:
         now = self.now()
         events = parse_ssh_log(lines, now)
         total = sum(len(t) for t in events.failures.values())
-        top = sorted(events.failures.items(), key=lambda item: -len(item[1]))[:3]
-        shown = ", ".join(f"{ip} ({len(times)})" for ip, times in top)
+        ranked = sorted(events.failures.items(), key=lambda item: (-len(item[1]), item[0]))
+        shown = ", ".join(f"{ip} ({len(times)})" for ip, times in ranked[:3])
         findings = [Finding("ssh.failed_logins", "SSH", "Failed SSH logins (24 h)", "PASS" if total == 0 else "INFO",
                             f"{total} from {len(events.failures)} address(es)" + (f": {shown}" if shown else ""),
                             "-", f"Read from {'/var/log/auth.log' if source == 'authlog' else 'the systemd journal'}.",
-                            "")]
+                            "", source_ips=tuple(ip for ip, _ in ranked))]
         attempts, minutes = self.thresholds.failed_ssh_attempts, self.thresholds.failed_ssh_window_minutes
         bursts = brute_force_sources(events, attempts, minutes)
         # A success from a brute-force source after its burst started: possibly a guessed password.
@@ -437,14 +439,15 @@ class SecurityScanner:
                 rationale = (f"After the failures, a login SUCCEEDED from {', '.join(compromised)} (users: "
                              f"{', '.join(sorted({u for ip in compromised for u in later[ip]}))}). "
                              "Treat the account as possibly compromised.")
-            first = sorted(bursts)[0]
+            ips = (*compromised, *(ip for ip in sorted(bursts) if ip not in compromised))
+            first = ips[0]
             findings.append(Finding("ssh.brute_force", "SSH", "Brute-force sources (24 h)", severity, listed,
                                     f"no address with {attempts}+ failures within {minutes} min", rationale,
-                                    f"Block an address (e.g. {first}): sudo ufw insert 1 deny from {first} (PyOctopus "
-                                    "will offer this in Stage 7.2); set 'PasswordAuthentication no'; consider "
-                                    "installing fail2ban."
+                                    f"Block the address with 'b' (needs sudo; it runs: sudo ufw prepend deny from "
+                                    f"{first}); set 'PasswordAuthentication no'; consider installing fail2ban."
                                     + (" Check the account's recent activity and change its password." if compromised
-                                       else "")))
+                                       else ""),
+                                    source_ips=ips))
         return findings
 
     # ---- network

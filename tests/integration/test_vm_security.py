@@ -88,3 +88,39 @@ def test_journalctl_maintenance_is_refused():
                  ["journalctl", *JOURNALCTL_SSH, "--follow"]):
         with pytest.raises(CommandNotAllowed):
             runner.run(argv, privileged=True)
+
+
+# ---- Stage 7.2: blocking an address. Plans only: nothing is executed on the VM firewall.
+
+def test_plan_block_ip_against_the_live_firewall(db):
+    from pyoctopus.db.repositories import FirewallActionRepository
+    from pyoctopus.services.firewall_admin import FirewallAdmin
+    from pyoctopus.services.firewall_policy import ssh_client_addresses
+
+    audit = AuditService(db, actor="vm-test")
+    admin = FirewallAdmin(CommandRunner(), audit, FirewallActionRepository(db), sudo_available=lambda: True)
+    before = subprocess.run(["sudo", "-n", "ufw", "status", "numbered"], capture_output=True, text=True, check=True,
+                            env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}).stdout
+
+    plan = admin.plan_block_ip("203.0.113.250").plan                    # TEST-NET-3: never a real host
+    assert plan is not None and plan.argv == ("ufw", "prepend", "deny", "from", "203.0.113.250")
+    assert plan.before.error is None and any("first among the IPv4 rules" in w for w in plan.warnings)
+    v6 = admin.plan_block_ip("2001:db8::250")
+    assert v6.plan is not None or "IPV6=no" in v6.decision.reasons[0]
+    for address, reason in (("127.0.0.1", "loopback"), ("10.0.0.0/8", "is a network"), ("any", "Invalid IP")):
+        assert reason in admin.plan_block_ip(address).decision.reasons[0]
+    for client in ssh_client_addresses(os.environ):                      # run it from an SSH session
+        assert "your own SSH connection" in admin.plan_block_ip(client).decision.reasons[0]
+    assert admin.plan_block_ip("198.51.100.250", active_ssh_client_ip="198.51.100.250").plan is None
+
+    after = subprocess.run(["sudo", "-n", "ufw", "status", "numbered"], capture_output=True, text=True, check=True,
+                           env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}).stdout
+    assert after == before and audit.recent() == []                     # nothing executed or recorded
+
+
+def test_bad_block_shapes_never_reach_ufw():
+    runner = CommandRunner()
+    for argv in (["ufw", "insert", "1", "deny", "from", "203.0.113.250"], ["ufw", "prepend", "deny", "from", "::1"],
+                 ["ufw", "prepend", "deny", "from", "0.0.0.0/0"], ["ufw", "prepend", "allow", "from", "203.0.113.250"]):
+        with pytest.raises(CommandNotAllowed):
+            runner.run(argv, privileged=True)

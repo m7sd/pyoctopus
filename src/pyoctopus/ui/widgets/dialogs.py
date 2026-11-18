@@ -76,18 +76,19 @@ class InputDialog(ModalScreen[str | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel"), *BUTTON_ARROWS]
 
     def __init__(self, title: str, prompt: str, *, placeholder: str = "",
-                 validator: Callable[[str], Any] | None = None) -> None:
+                 validator: Callable[[str], Any] | None = None, value: str = "") -> None:
         super().__init__()
         self._title = sanitize(title)
         self._prompt = sanitize(prompt, keep_newlines=True)
         self._placeholder = placeholder
         self._validator = validator
+        self._value = sanitize(value)
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Label(self._title, classes="dialog-title", markup=False)
             yield Static(self._prompt, markup=False)
-            yield Input(placeholder=self._placeholder, id="value")
+            yield Input(self._value, placeholder=self._placeholder, id="value")
             yield Static("", id="error", classes="dialog-error", markup=False)
             with Horizontal(classes="dialog-buttons"):
                 yield Button("OK", id="ok", variant="primary")

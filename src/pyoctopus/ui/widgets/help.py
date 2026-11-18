@@ -71,6 +71,7 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Security", (
         ("/", "Filter findings by severity, category, check or value"),
         ("Enter", "Details: why it matters, current vs recommended value, remediation"),
+        ("b", "Block an IP address (the selected finding's offender; needs sudo; shows the ufw command, asks first)"),
         ("r", "Re-scan (read-only; after 'a', SSH and firewall checks use the live values)"),
     )),
     ("Dialogs", (

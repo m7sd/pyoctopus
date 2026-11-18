@@ -411,7 +411,7 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
 
 ## Stage 7.1: Security posture scan and SSH login monitoring (module 6)
 
-- **Scope.** This stage covers two of module 6's three capabilities: configuration checks with recommendations, and SSH login monitoring with brute-force detection. Administrator-initiated IP blocking needs a new `ufw insert 1 deny from ADDRESS` shape and the plan → confirm → execute flow, so it is deferred to Stage 7.2. Until then the remediation text shows the command.
+- **Scope.** This stage covers two of module 6's three capabilities: configuration checks with recommendations, and SSH login monitoring with brute-force detection. Administrator-initiated IP blocking was added in Stage 7.2 (below).
 - **Read-only by construction** (`services/security_audit.py`):
   - The scanner reads files under an injectable `root`, so tests use a fake host tree and never read the real `/etc`, `/proc` or `/sys`.
   - The only commands are `sshd -T` (the existing `user=root` shape), `ufw status`, and one new `journalctl` shape.
@@ -452,6 +452,39 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
 - **Tests.**
   - `make_security_root` in `tests/conftest.py` builds the fake host tree, including a burst of failed logins.
   - `tests/integration/test_vm_security.py` is VM-only and read-only: it checks that file metadata is unchanged after a real scan and compares results with `ufw status` and `/proc`.
+
+## Stage 7.2: Administrator-initiated IP blocking (module 6)
+
+- **Command shape: `ufw prepend deny from ADDRESS`, not `ufw insert 1 …`.** The installed ufw 0.36.2 (`ufw/frontend.py`) numbers IPv4 rules before IPv6 rules and rejects a position outside the address's own family:
+  - `insert 1` for an IPv6 address fails with "Invalid position '1'" whenever any IPv4 rule exists. That is the normal case, since `allow 22/tcp` creates one rule per family.
+  - `insert 1` for IPv4 fails when only IPv6 rules exist, and both forms fail on an empty ruleset.
+  - `prepend` puts the rule first in its own family in every case (empty, inactive, IPv4 or IPv6). It does not depend on rule numbers, so the rules cannot shift between planning and execution. `insert` remains refused completely.
+- **The argument rule** accepts exactly `prepend deny from ADDRESS`, where ADDRESS must already be in the canonical form `validate_block_address` returns. That rules out:
+  - networks, `any`, `0.0.0.0` / `::`, loopback, multicast, IPv4-mapped and scoped (`%eth0`) addresses;
+  - upper-case or uncompressed IPv6, and any `to`/`port`/`proto` suffix.
+  - The runner applies the same validator, so a refused address never starts a process.
+- **Policy** (`check_block`, pure):
+  - **Own session.** The address of PyOctopus's own SSH session (from `SSH_CONNECTION`/`SSH_CLIENT`, or an injectable value) is refused. ufw's `before.rules` keep established connections, so the session itself survives, but any reconnection would be blocked.
+  - **Already blocked.** An existing DENY/REJECT of all incoming traffic from exactly that address is refused as a duplicate. This works on running rules and, while UFW is inactive, on saved rules (`ufw show added`).
+  - **IPv6 off.** IPv6 addresses are refused while `/etc/default/ufw` has `IPV6=no`.
+  - **Warnings:**
+    - the rule goes first and blocks every port, SSH included;
+    - a user is currently logged in from that address (it may be a guessed password, so this is a warning, not a refusal);
+    - the address is in a local network (RFC 1918, CGNAT, link-local, ULA; not Python's `is_private`, which includes the documentation ranges);
+    - UFW is inactive, so the rule is saved and applies once enabled.
+- **Pipeline.** `FirewallAdmin.plan_block_ip` → `ConfirmDialog` showing the exact `sudo -n -- ufw prepend deny from ADDRESS` → `execute` → verify:
+  - `execute` re-reads the firewall and re-checks the policy, including a fresh SSH-client check;
+  - it runs the command once and invalidates the cached UFW state;
+  - it then verifies that a matching deny rule exists.
+  - **Audit:** `firewall.block_ip` in module `firewall`, plus a `firewall_actions` row (`deny`, `in`, protocol `any`, source address). Declined confirmations are `cancelled`.
+- **Security view.**
+  - **Findings carry `source_ips`.** Failed-login and brute-force findings list their offending addresses (most failures first, compromised sources first), so the UI never parses display text.
+  - **Choosing the address.** `b` plans directly when the selected finding has one offender. Otherwise it opens a prompt pre-filled with the first offender, or an empty prompt.
+  - **Without sudo**, `b` shows a notification saying to press `a` first. Unlike `a` in the Firewall view, `b` has no app-wide meaning to fall through to, so disabling it silently would do nothing visible.
+  - **After a successful block**, the view re-scans.
+- **Tests.**
+  - `ufw_sim` implements `prepend` (first in its family).
+  - The VM test only plans a block of a TEST-NET address and checks that `ufw status numbered` is unchanged and nothing was audited.
 
 ## ServAnvil ideas deliberately not adopted
 

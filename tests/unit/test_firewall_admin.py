@@ -108,8 +108,9 @@ def test_parse_show_added():
 def test_parse_defaults_and_ssh_ports():
     assert parse_defaults('# x\nDEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n'
                           "DEFAULT_FORWARD_POLICY='REJECT'\nIPV6=yes\nDEFAULT_X=1\n") == \
-        {"incoming": "deny", "outgoing": "allow", "routed": "reject"}
+        {"incoming": "deny", "outgoing": "allow", "routed": "reject", "ipv6": "yes"}
     assert parse_defaults('DEFAULT_INPUT_POLICY="WEIRD"\n')["incoming"] == "unknown"
+    assert parse_defaults('IPV6="no"\n') == {"ipv6": "no"} and parse_defaults("IPV6=YES\n") == {"ipv6": "yes"}
     assert parse_ssh_ports("port 2222\nport 22\naddressfamily any\nport x\n") == (22, 2222)
 
 
@@ -346,3 +347,209 @@ def test_corrupted_plan_never_reaches_ufw(admin, audit, ufw_sim, monkeypatch):
     monkeypatch.setattr(FirewallPlan, "argv", property(lambda self: ("ufw", "reset")))
     result = admin.execute(plan)
     assert result.outcome is Outcome.ERROR and ufw_sim["changes"] == []
+
+
+# ---- blocking one address (Security, Stage 7.2): ufw prepend deny from ADDRESS
+
+from pyoctopus.core.validators import validate_block_address  # noqa: E402
+from pyoctopus.services.firewall_admin import users_logged_in_from  # noqa: E402
+from pyoctopus.services.firewall_policy import BlockSpec, check_block, ssh_client_addresses  # noqa: E402
+from pyoctopus.services.monitoring import SessionInfo, SessionStats  # noqa: E402
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("203.0.113.9", "203.0.113.9"), (" 203.0.113.9 ", "203.0.113.9"), ("2001:DB8:0::7", "2001:db8::7"),
+    ("10.1.2.3", "10.1.2.3"), ("fe80::1", "fe80::1"),
+])
+def test_block_address_is_canonical(value, expected):
+    assert validate_block_address(value) == expected
+
+
+@pytest.mark.parametrize("value, message", [
+    ("", "cannot be empty"), ("   ", "cannot be empty"), ("any", "Invalid IP"), ("anywhere", "Invalid IP"),
+    ("203.0.113.0/24", "is a network"), ("0.0.0.0/0", "is a network"), ("::/0", "is a network"),
+    ("203.0.113.9/32", "is a network"), ("1.2.3", "Invalid IP"), ("1.2.3.4; reboot", "Invalid IP"),
+    ("-1.2.3.4", "Invalid IP"), ("127.0.0.1", "loopback"), ("127.8.9.10", "loopback"), ("::1", "loopback"),
+    ("0.0.0.0", "every address"), ("::", "every address"), ("224.0.0.1", "multicast"), ("ff02::1", "multicast"),
+    ("::ffff:203.0.113.9", "IPv4-mapped"), ("fe80::1%eth0", "scoped"), ("01.2.3.4", "Invalid IP"),
+])
+def test_block_address_refusals(value, message):
+    with pytest.raises(ValidationError, match=message):
+        validate_block_address(value)
+
+
+def test_block_spec_and_existing_blocks():
+    spec = BlockSpec("203.0.113.7")
+    assert spec.argv == ("ufw", "prepend", "deny", "from", "203.0.113.7") and spec.text == "deny from 203.0.113.7"
+    assert not spec.v6 and BlockSpec("2001:db8::7").v6
+    _, rules = parse_status(NUMBERED)
+    assert [r.number for r in rules if spec.blocked_by(r)] == [5]
+    assert BlockSpec("2001:db8::7").blocked_by(Rule(9, "Anywhere (v6)", "REJECT", "IN", "2001:db8::7"))
+    assert not spec.blocked_by(Rule(1, "22/tcp", "DENY", "IN", "203.0.113.7"))         # one port only
+    assert not spec.blocked_by(Rule(1, "Anywhere", "ALLOW", "IN", "203.0.113.7"))
+    assert not spec.blocked_by(Rule(1, "Anywhere", "DENY", "OUT", "203.0.113.7"))
+    assert not spec.blocked_by(Rule(1, "Anywhere", "DENY", "IN", "203.0.113.0/24"))
+    assert spec.blocked_by(parse_show_added("ufw deny from 203.0.113.7\n")[0])          # inactive: saved rules
+
+
+def test_ssh_client_addresses():
+    assert ssh_client_addresses({}) == ()
+    assert ssh_client_addresses({"SSH_CONNECTION": "198.51.100.4 50000 10.0.0.5 22"}) == ("198.51.100.4",)
+    assert ssh_client_addresses({"SSH_CLIENT": "2001:DB8::4 50000 22"}) == ("2001:db8::4",)
+    mapped = ssh_client_addresses({"SSH_CONNECTION": "::ffff:198.51.100.4 1 ::ffff:10.0.0.5 22",
+                                   "SSH_CLIENT": "198.51.100.4 1 22"})
+    assert len(mapped) == 2 and mapped[1] == "198.51.100.4" and mapped[0].startswith("::ffff:")
+    assert ssh_client_addresses({"SSH_CONNECTION": "fe80::1%eth0 1 fe80::2 22"}) == ("fe80::1",)
+    assert ssh_client_addresses({"SSH_CONNECTION": "garbage", "SSH_CLIENT": "  "}) == ()
+
+
+def test_check_block_policy():
+    _, rules = parse_status(NUMBERED)
+    ok = check_block(BlockSpec("198.51.100.20"), rules, active=True, protected=())
+    assert ok.allowed and "first among the IPv4 rules" in ok.warnings[0] and len(ok.warnings) == 1
+    mine = check_block(BlockSpec("198.51.100.4"), rules, active=True, protected=("198.51.100.4",))
+    assert not mine.allowed and "your own SSH connection" in mine.reasons[0] and "lock you out" in mine.reasons[0]
+    assert "already blocked (rule 'Anywhere DENY IN 203.0.113.7')" in check_block(
+        BlockSpec("203.0.113.7"), rules, active=True, protected=()).reasons[0]
+    assert "IPV6=no" in check_block(BlockSpec("2001:db8::7"), rules, active=True, protected=(),
+                                    ipv6_enabled=False).reasons[0]
+    assert check_block(BlockSpec("2001:db8::7"), rules, active=True, protected=()).warnings[0].startswith(
+        "The rule goes first among the IPv6 rules")
+    inactive = check_block(BlockSpec("10.0.0.9"), [], active=False, protected=(), logged_in=("alice",))
+    assert inactive.allowed and inactive.warnings[0].startswith("Logged in from 10.0.0.9 now: alice")
+    assert any("private address" in w for w in inactive.warnings)
+    for local, expected in (("fd00::1", True), ("172.20.0.1", True), ("172.32.0.1", False), ("100.64.1.1", True)):
+        warnings = check_block(BlockSpec(local), [], active=True, protected=()).warnings
+        flagged = any("private address" in w for w in warnings)
+        assert flagged is expected, local
+    assert inactive.warnings[-1].startswith("UFW is inactive: the rule is saved")
+
+
+def test_users_logged_in_from():
+    stats = SessionStats(sessions=(SessionInfo("alice", "pts/0", "203.0.113.9", 1.0),
+                                   SessionInfo(None, "pts/1", "203.0.113.9", 1.0),
+                                   SessionInfo("bob", "pts/2", "2001:DB8::1", 1.0),
+                                   SessionInfo("carol", "tty1", None, 1.0),
+                                   SessionInfo("dave", "pts/3", "host.example", 1.0)))
+    assert users_logged_in_from(stats, "203.0.113.9") == ("?", "alice")
+    assert users_logged_in_from(stats, "2001:db8::1") == ("bob",) and users_logged_in_from(stats, "1.1.1.1") == ()
+
+
+@pytest.fixture
+def blocker(fake_runner, audit, db, ufw_sim, tmp_path):
+    defaults = tmp_path / "default-ufw"
+    defaults.write_text('DEFAULT_INPUT_POLICY="DROP"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\nIPV6=yes\n')
+    sudo, clients, logged_in = [True], [()], {}
+    fw = FirewallAdmin(fake_runner, audit, FirewallActionRepository(db), sudo_available=lambda: sudo[0],
+                       defaults_path=defaults, on_change=lambda: changed.append(1),
+                       ssh_clients=lambda: clients[0], logged_in_from=lambda a: logged_in.get(a, ()))
+    changed = []
+    fw.sudo, fw.clients, fw.logged_in, fw.changed, fw.defaults_file = sudo, clients, logged_in, changed, defaults
+    return fw
+
+
+def rows_of(admin):
+    return [r.text for r in admin.snapshot().rules]
+
+
+def test_block_end_to_end(blocker, audit, db, ufw_sim):
+    plan = plan_of(blocker.plan_block_ip(" 203.0.113.9 "))
+    assert plan.argv == ("ufw", "prepend", "deny", "from", "203.0.113.9") and ufw_sim["changes"] == []
+    assert plan.target == "deny from 203.0.113.9" and plan.audit_action == "firewall.block_ip"
+    result = blocker.execute(plan)
+    assert result.ok and result.message == "firewall.block_ip deny from 203.0.113.9: done." and blocker.changed
+    assert ufw_sim["changes"] == [("prepend", "deny", "from", "203.0.113.9")]
+    assert rows_of(blocker)[0] == "Anywhere DENY IN 203.0.113.9"                     # first: ahead of SSH
+    entry = audit.recent(1)[0]
+    assert (entry["module"], entry["action"], entry["outcome"]) == ("firewall", "firewall.block_ip", "success")
+    assert json.loads(entry["command"]) == ["sudo", "-n", "--", "ufw", "prepend", "deny", "from", "203.0.113.9"]
+    assert "Anywhere DENY IN 203.0.113.9" in json.loads(entry["details"])["after"]["rules"]
+    [row] = FirewallActionRepository(db).for_audit(entry["id"])
+    assert (row["operation"], row["direction"], row["protocol"], row["source"], row["port"], row["rule_text"]) == (
+        "deny", "in", "any", "203.0.113.9", None, "deny from 203.0.113.9")
+    assert "already blocked" in blocker.plan_block_ip("203.0.113.9").decision.reasons[0]
+
+
+def test_block_ipv6_goes_first_among_the_ipv6_rules(blocker, ufw_sim):
+    blocker.execute(plan_of(blocker.plan_block_ip("2001:db8::7")))
+    rows = rows_of(blocker)
+    first_v6 = next(i for i, text in enumerate(rows) if "(v6)" in text or "2001:" in text)
+    assert rows[first_v6] == "Anywhere (v6) DENY IN 2001:db8::7" and rows[0] == "22/tcp ALLOW IN Anywhere"
+
+
+def test_block_while_inactive_and_with_an_empty_ruleset(blocker, ufw_sim):
+    ufw_sim["active"], ufw_sim["rules"] = False, []
+    outcome = blocker.plan_block_ip("198.51.100.20")
+    assert outcome.plan.argv == ("ufw", "prepend", "deny", "from", "198.51.100.20")      # same shape when empty
+    assert "UFW is inactive: the rule is saved" in outcome.plan.warnings[-1]
+    assert blocker.execute(outcome.plan).ok
+    assert [r.text for r in blocker.snapshot().rules] == ["Anywhere DENY IN 198.51.100.20"]
+
+
+def test_block_refusals(blocker, ufw_sim):
+    for ip, reason in (("127.0.0.1", "loopback"), ("10.0.0.0/8", "is a network"), ("", "cannot be empty"),
+                       ("any", "Invalid IP")):
+        outcome = blocker.plan_block_ip(ip)
+        assert outcome.plan is None and reason in outcome.decision.reasons[0]
+    blocker.clients[0] = ("198.51.100.4",)
+    assert "your own SSH connection" in blocker.plan_block_ip("198.51.100.4").decision.reasons[0]
+    blocker.clients[0] = ()
+    assert "your own SSH connection" in blocker.plan_block_ip(
+        "2001:db8::4", active_ssh_client_ip="2001:DB8::4").decision.reasons[0]
+    blocker.defaults_file.write_text('DEFAULT_INPUT_POLICY="DROP"\nIPV6=no\n')
+    assert "IPV6=no" in blocker.plan_block_ip("2001:db8::4").decision.reasons[0]
+    blocker.sudo[0] = False
+    assert "press 'a'" in blocker.plan_block_ip("203.0.113.9").decision.reasons[0]
+    assert ufw_sim["changes"] == []
+
+
+def test_block_warns_about_a_logged_in_user(blocker, ufw_sim):
+    blocker.logged_in["203.0.113.9"] = ("alice",)
+    assert plan_of(blocker.plan_block_ip("203.0.113.9")).warnings[0].startswith("Logged in from 203.0.113.9 now")
+
+
+def test_block_rechecks_at_execution(blocker, audit, ufw_sim):
+    plan = plan_of(blocker.plan_block_ip("203.0.113.9"))
+    blocker.clients[0] = ("203.0.113.9",)                  # the session's address changed (e.g. tmux reattach)
+    result = blocker.execute(plan)
+    assert result.outcome is Outcome.DENIED and "your own SSH connection" in result.message
+    blocker.clients[0] = ()
+    plan = plan_of(blocker.plan_block_ip("203.0.113.9"))
+    blocker.execute(plan_of(blocker.plan_block_ip("203.0.113.9")))       # blocked meanwhile
+    result = blocker.execute(plan)
+    assert result.outcome is Outcome.DENIED and "already blocked" in result.message
+    assert ufw_sim["changes"] == [("prepend", "deny", "from", "203.0.113.9")]
+    assert [e["outcome"] for e in audit.recent(3)] == ["denied", "success", "denied"]
+
+
+def test_block_failure_and_no_effect(blocker, ufw_sim):
+    ufw_sim["fail"]["prepend"] = (1, "ERROR: Could not update running firewall")
+    result = blocker.execute(plan_of(blocker.plan_block_ip("203.0.113.9")))
+    assert not result.ok and "unchanged. Nothing was retried" in result.message and len(ufw_sim["changes"]) == 1
+    ufw_sim["fail"] = {}
+    ufw_sim["no_effect"] = {"prepend"}
+    result = blocker.execute(plan_of(blocker.plan_block_ip("203.0.113.9")))
+    assert result.ok and "did not take effect" in result.message
+
+
+def test_block_cancelled_is_audited(blocker, audit, db, ufw_sim):
+    blocker.record_cancelled(plan_of(blocker.plan_block_ip("203.0.113.9")))
+    entry = audit.recent(1)[0]
+    assert (entry["action"], entry["outcome"]) == ("firewall.block_ip", "cancelled") and ufw_sim["changes"] == []
+    assert FirewallActionRepository(db).for_audit(entry["id"])[0]["source"] == "203.0.113.9"
+
+
+def test_block_plan_needs_an_address():
+    with pytest.raises(ValueError):
+        FirewallPlan("block_ip")
+    with pytest.raises(ValueError):
+        FirewallPlan("enable", block=BlockSpec("203.0.113.9"))
+
+
+def test_default_ssh_client_detection_reads_the_environment(fake_runner, audit, db, ufw_sim, tmp_path, monkeypatch):
+    monkeypatch.setenv("SSH_CONNECTION", "198.51.100.77 50000 10.0.0.5 22")
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    fw = FirewallAdmin(fake_runner, audit, FirewallActionRepository(db), sudo_available=lambda: True,
+                       defaults_path=tmp_path / "missing")
+    assert fw.ssh_clients() == ("198.51.100.77",) and fw.logged_in_from("198.51.100.77") == ()
+    assert "your own SSH connection" in fw.plan_block_ip("198.51.100.77").decision.reasons[0]
