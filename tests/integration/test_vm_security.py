@@ -68,7 +68,7 @@ def test_scan_with_sudo_reads_the_real_host(db):
     shadow = os.stat("/etc/shadow")
     assert found["acct.shadow_mode"].value.startswith(f"{stat.S_IMODE(shadow.st_mode):04o} uid {shadow.st_uid}")
     assert "ssh.failed_logins" in found or "ssh.logins" in found
-    assert {f.category for f in result.findings} == {"SSH", "Network", "Accounts", "Kernel", "System"}
+    assert {f.category for f in result.findings} == {"SSH", "Network", "Accounts", "Kernel", "System", "Local"}
     (entry,) = AuditService(db, actor="vm-test").recent(module="security")
     assert entry["action"] == "security.scan" and entry["message"] == result.summary
 
