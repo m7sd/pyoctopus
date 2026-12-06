@@ -23,7 +23,7 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("Esc", "Leave a field, or return to the module menu"),
         ("?", "Show this help"),
         ("a", "Authenticate sudo (the password is typed into sudo, not PyOctopus)"),
-        ("Ctrl+P", "Command palette"),
+        ("Ctrl+P", "Command palette (also: \"Cycle logo colors\"; clicking the Dashboard logo does the same)"),
         ("q", "Quit"),
     )),
     ("Module menu", (

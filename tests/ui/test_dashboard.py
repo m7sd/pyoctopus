@@ -70,7 +70,29 @@ async def test_firewall_tile_separates_configured_from_live(app_context, fake_ru
 
 
 async def test_firewall_live_refused_by_sudo(app_context, fake_runner):
+    # sudo's "a password is required": the cached credentials expired. The tile and the header say so,
+    # and the next refresh asks for 'a' instead of repeating the refused command.
     fake_runner.script(["ufw", "status"], returncode=1, stderr="sudo: a password is required",
+                       outcome=Outcome.DENIED)
+    app_context.set_sudo_cached(True)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=(140, 50)) as pilot:
+        view = app.query_one(DashboardView)
+        await wait_for_refresh(pilot, view)
+        for _ in range(40):
+            if "needs sudo authentication (press 'a')" in tile(app, "firewall"):
+                break
+            await pilot.pause(0.05)
+        assert "Live status needs sudo authentication (press 'a')." in tile(app, "firewall")
+        assert not app_context.sudo_available
+        assert "sudo not authenticated" in str(app.query_one("#banner").render())
+        refused = [argv for argv, _ in fake_runner.calls if argv == ("ufw", "status")]
+        await wait_for_refresh(pilot, view)
+        assert [argv for argv, _ in fake_runner.calls if argv == ("ufw", "status")] == refused
+
+
+async def test_firewall_live_refused_for_another_reason(app_context, fake_runner):
+    fake_runner.script(["ufw", "status"], returncode=1, stderr="sudo: tester is not allowed to run ufw",
                        outcome=Outcome.DENIED)
     app_context.set_sudo_cached(True)
     app = PyOctopusApp(app_context)

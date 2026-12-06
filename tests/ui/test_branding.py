@@ -133,3 +133,69 @@ async def test_dashboard_tiles_use_two_columns_on_narrow_terminals(app_context):
         await pilot.resize_terminal(120, 40)
         await pilot.pause()
         assert app.query_one("#dash-tiles").styles.grid_size_columns == 3
+
+
+# ---- logo colour presets (click the logo, or "Cycle logo colors" in Ctrl+P)
+
+def _span_colors(text):
+    """The colour of each span as #rrggbb: a Rich Text says "bold #f2c14e", a rendered Static
+    "rgb(242,193,78) bold"."""
+    from rich.color import Color
+    colors = []
+    for span in text.spans:
+        tokens = [t for t in str(span.style).replace(", ", ",").split() if t not in ("bold", "italic")]
+        colors += [Color.parse(token).triplet.hex for token in tokens]
+    return colors
+
+
+def test_presets_are_distinct_two_tone_pairs():
+    from pyoctopus.ui.widgets.brand import DEFAULT_PRESET, LOGO_PRESETS, title_line
+    assert DEFAULT_PRESET is LOGO_PRESETS[0] and DEFAULT_PRESET.name == "Gold & Cyan"
+    assert 4 <= len(LOGO_PRESETS) <= 5 and len({p.name for p in LOGO_PRESETS}) == len(LOGO_PRESETS)
+    assert all(p.first != p.rest for p in LOGO_PRESETS)
+    for preset in LOGO_PRESETS:
+        text = wordmark_text(preset)
+        assert text.plain.split("\n") == wordmark_lines()                    # same letters, new colours
+        assert set(_span_colors(text)) == {preset.first, preset.rest}
+        assert _span_colors(title_line(preset))[:2] == [preset.first, preset.rest]
+
+
+async def test_logo_cycles_presets_without_touching_the_footer(app_context):
+    from textual.app import SystemCommand
+    from pyoctopus.ui.widgets.brand import LOGO_PRESETS, BrandHeader
+    from tests.ui.test_keyboard import shown_keys
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=(120, 40), notifications=True) as pilot:
+        brand = app.query_one(BrandHeader)
+        footer, keys, bindings = await footer_line(pilot, app), shown_keys(app), dict(app._bindings.key_to_bindings)
+        assert brand.preset is LOGO_PRESETS[0]
+        seen = []
+        for _ in LOGO_PRESETS:                                     # a full cycle by clicking the logo
+            await pilot.click("#brand-wordmark")
+            seen.append(brand.preset)
+            # checked at once: each notification disappears after 2 s, which a slow run can exceed
+            assert f"Logo colors: {brand.preset.name}" in [n.message for n in app._notifications]
+            wordmark = app.query_one("#brand-wordmark").render()
+            assert set(_span_colors(wordmark)) == {brand.preset.first, brand.preset.rest}
+        assert seen == [*LOGO_PRESETS[1:], LOGO_PRESETS[0]]           # back to the default
+        commands = [c for c in app.get_system_commands(app.screen) if isinstance(c, SystemCommand)]
+        (cycle,) = [c for c in commands if c.title == "Cycle logo colors"]
+        # A click in the Dashboard moves the keyboard focus into it (Textual focuses on mouse-down), so the
+        # footer shows "esc Menu"; Esc returns to the menu, whose footer must be exactly as before.
+        await pilot.press("escape")
+        focused = app.focused
+        cycle.callback()                                            # the command palette entry
+        assert brand.preset is LOGO_PRESETS[1] and app.focused is focused
+        await pilot.pause()
+        assert await footer_line(pilot, app) == footer and shown_keys(app) == keys
+        assert dict(app._bindings.key_to_bindings) == bindings and app.current_module == "dashboard"
+        assert "cycle_logo_colors" not in {b.action for bs in bindings.values() for b in bs}
+
+
+async def test_logo_colors_in_the_short_title_line(app_context):
+    from pyoctopus.ui.widgets.brand import LOGO_PRESETS
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.click("#brand-line")                            # the one-line title on 80x24
+        line = app.query_one("#brand-line").render()
+        assert _span_colors(line)[:2] == [LOGO_PRESETS[1].first, LOGO_PRESETS[1].rest]

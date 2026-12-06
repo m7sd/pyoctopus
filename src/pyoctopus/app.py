@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 
-from textual.app import App, ComposeResult, SuspendNotSupported
+from textual.app import App, ComposeResult, SuspendNotSupported, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.message import Message
+from textual.screen import Screen
 from textual.widget import Widget
 from textual.widgets import ContentSwitcher, Footer, Header, Label, ListItem, ListView, Static
 
@@ -28,7 +30,7 @@ from pyoctopus.ui.screens.firewall import FirewallView
 from pyoctopus.ui.screens.security import SecurityView
 from pyoctopus.ui.screens.services import ServicesView
 from pyoctopus.ui.screens.users import AccountsView
-from pyoctopus.ui.widgets.brand import NAME, TAGLINE
+from pyoctopus.ui.widgets.brand import LOGO_PRESETS, NAME, TAGLINE, BrandHeader
 from pyoctopus.ui.widgets.help import HelpScreen
 
 log = logging.getLogger(__name__)
@@ -168,6 +170,20 @@ class PyOctopusApp(App):
 
     def action_help(self) -> None:
         self.push_screen(HelpScreen())
+
+    def get_system_commands(self, screen: Screen) -> Iterable[SystemCommand]:
+        yield from super().get_system_commands(screen)
+        yield SystemCommand("Cycle logo colors", "Show the PyOctopus logo in the next color preset",
+                            self.action_cycle_logo_colors)
+
+    def action_cycle_logo_colors(self) -> None:
+        """Next logo colour preset (clicking the logo, or Ctrl+P). Cosmetic, for this session only:
+        no key binding, so the footer and the shortcuts stay as they are."""
+        brand = self.query_one(BrandHeader)
+        index = LOGO_PRESETS.index(brand.preset) if brand.preset in LOGO_PRESETS else -1
+        preset = LOGO_PRESETS[(index + 1) % len(LOGO_PRESETS)]
+        brand.show_preset(preset)
+        self.notify(f"Logo colors: {preset.name}", timeout=2)
 
     def _activate_live_views(self, visible_id: str) -> None:
         """Refresh only the visible live view; pause the others."""

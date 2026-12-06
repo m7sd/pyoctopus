@@ -235,3 +235,18 @@ def test_a_scan_during_which_sudo_expires_says_so(app_context, fake_runner):
     assert any("sudo credentials expired during the scan" in n for n in result.notes)
     entry = app_context.audit.recent(module="security")[0]
     assert entry["outcome"] == "success"
+
+
+def test_a_refusal_inside_the_live_firewall_read_does_not_deadlock(app_context, fake_runner):
+    # The reader holds its lock around 'ufw status'; the refusal invalidates that same cache.
+    import threading
+    app_context.set_sudo_cached(True)
+    fake_runner.script(["ufw", "status"], stderr=EXPIRED_RS, returncode=1, outcome=Outcome.DENIED)
+    answer = []
+    worker = threading.Thread(target=lambda: answer.append(app_context.firewall.live(True)), daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "live() deadlocked on its own lock"
+    assert answer[0].state is None and "sudo refused" in answer[0].detail
+    assert not app_context.sudo_available
+    assert app_context.firewall.live(app_context.sudo_available).detail.endswith("(press 'a').")

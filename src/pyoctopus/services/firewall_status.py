@@ -53,7 +53,9 @@ class UfwStatusReader:
         self.conf_path = conf_path
         self.cache_seconds = cache_seconds
         self._clock = clock
-        self._lock = threading.Lock()
+        # Reentrant: when sudo refuses the 'ufw status' run inside live(), the runner's sudo-refused
+        # listener marks sudo as expired, which invalidates this cache on the same thread.
+        self._lock = threading.RLock()
         self._live_cache: tuple[float, FirewallState] | None = None
 
     def configured(self) -> FirewallState:

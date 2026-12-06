@@ -76,7 +76,10 @@ class AppContext:
         with self._sudo_lock:
             if self.privileges.is_root or not self.privileges.sudo_cached:
                 return
-            self.set_sudo_cached(False)
+            self.privileges = replace(self.privileges, sudo_cached=False)
+        # Outside the lock: the caller may hold another lock (the firewall reader's, around 'ufw status'),
+        # and another thread may be waiting for that one while holding this.
+        self.firewall.invalidate()
         log.info("sudo refused a privileged command: the cached credentials expired or were revoked")
         for listener in list(self.sudo_lost_listeners):
             listener()
