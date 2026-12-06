@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from pyoctopus.config import Thresholds
-from pyoctopus.core.command_rules import JOURNALCTL_SSH
+from pyoctopus.core.command_rules import JOURNALCTL_AUTH, JOURNALCTL_SSH
 from pyoctopus.core.results import Outcome
 from pyoctopus.db.repositories import SecurityEventRepository
 from pyoctopus.services.accounts import AccountReader
@@ -28,6 +28,7 @@ from pyoctopus.services.security_audit import (
 from tests.conftest import FAKE_PASSWD, SECURITY_NOW, make_security_root
 
 JOURNAL = ["journalctl", *JOURNALCTL_SSH]
+AUTH_JOURNAL = ["journalctl", *JOURNALCTL_AUTH]
 
 
 @pytest.fixture
@@ -153,10 +154,10 @@ def test_full_scan_of_the_fake_host(fake_runner, audit, db, account_files, ufw_c
     scanner = make_scanner(fake_runner, audit, db, account_files, ufw_conf, host)
     result = scanner.scan()
     found = by_id(result)
-    assert result.summary == "13 passed · 5 warnings · 1 failed" and result.counts["INFO"] == 3
+    assert result.summary == "15 passed · 5 warnings · 1 failed" and result.counts["INFO"] == 3
     severities = [f.severity for f in result.findings]
     assert severities == sorted(severities, key=["FAIL", "WARN", "INFO", "PASS"].index)
-    assert {f.category for f in result.findings} == {"SSH", "Network", "Accounts", "Kernel", "System"}
+    assert {f.category for f in result.findings} == {"SSH", "Local", "Network", "Accounts", "Kernel", "System"}
     assert all(f.remediation == "" for f in result.findings if f.severity == "PASS")
     assert all(f.remediation for f in result.findings if f.severity in ("FAIL", "WARN"))
     assert found["ssh.permit_root_login"].severity == "FAIL"
@@ -276,7 +277,7 @@ def test_journal_is_used_when_auth_log_is_unreadable(fake_runner, audit, db, acc
     found = by_id(result)
     assert found["ssh.failed_logins"].value == "1 from 1 address(es): 192.0.2.7 (1)"
     assert "systemd journal" in found["ssh.failed_logins"].rationale
-    assert fake_runner.calls == [(tuple(JOURNAL), False)]
+    assert fake_runner.calls == [(tuple(JOURNAL), False), (tuple(AUTH_JOURNAL), False)]
 
 
 def test_journal_with_sudo_when_unprivileged_read_is_empty(fake_runner, audit, db, account_files, ufw_conf, host):

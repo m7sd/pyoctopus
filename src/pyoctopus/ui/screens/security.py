@@ -11,7 +11,8 @@ remediation), 'b' block an IP address, 'r' re-scan.
 Blocking uses the Firewall module's pipeline (FirewallAdmin.plan_block_ip → ConfirmDialog with the exact
 ``sudo -n -- ufw prepend deny from ADDRESS`` → execute → verify, audited as firewall.block_ip). With
 one offending address on the selected row it is planned directly; otherwise a prompt asks for the
-address, pre-filled with the first offending one.
+address, pre-filled with the first offending one. Findings about local logins (su, sudo, console) have
+no address: 'b' explains that and points to User & Access instead of prompting.
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ COLUMNS = ("Severity", "Category", "Check", "Status / value")
 HINT = "/ filter  ⏎ details  b block IP  r re-scan"
 BLOCK_GROUP = "security-block"
 BLOCK_SUDO = "Blocking an address needs sudo authentication: press 'a', then 'b' again."
+NOT_BLOCKABLE = ("Local logins (su, sudo, console, login screen) have no IP address to block. To stop an account, "
+                 "lock or disable it in User & Access (3): select the user and press 'l'.")
 SEVERITY_STYLE = {"FAIL": "bold red", "WARN": "yellow", "INFO": "cyan", "PASS": "green"}
 
 
@@ -175,12 +178,16 @@ class SecurityView(LiveRefresh, Vertical):
         if self._busy:
             self.app.notify("A block is already in progress.", severity="warning")
             return
+        key = _selected_key(self.query_one("#security-table", DataTable))
+        finding = self.finding(key) if key is not None else None
+        if finding is not None and not finding.blockable:
+            self.app.notify(NOT_BLOCKABLE, title="No address to block", severity="warning", markup=False)
+            return
         if not self.ctx.sudo_available:
             # 'b' has no other meaning, so it explains instead of doing nothing (cf. 'a' in the Firewall view).
             self.app.notify(BLOCK_SUDO, title="sudo needed", severity="warning")
             return
-        key = _selected_key(self.query_one("#security-table", DataTable))
-        ips = self.finding(key).source_ips if key is not None else ()
+        ips = finding.source_ips if finding is not None else ()
         if len(ips) == 1:
             self._plan(ips[0])
             return

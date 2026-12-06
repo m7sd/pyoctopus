@@ -15,6 +15,7 @@ from pyoctopus.context import AppContext
 from pyoctopus.core.preflight import PreflightCheck
 from pyoctopus.core.privilege import PrivilegeStatus
 from pyoctopus.core.results import CommandResult, Outcome
+from pyoctopus.core.runner import _sudo_refused
 from pyoctopus.db.database import Database
 from pyoctopus.db.migrate import migrate
 from pyoctopus.db.repositories import SystemEventRepository
@@ -36,6 +37,13 @@ class FakeRunner:
     as_users: list[str | None] = field(default_factory=list)
     root: bool = False
     sudo_refresh_ok: bool = True
+    # Stage 8.2: 'sudo -n -k -- true' answer (True: sudo will ask for a password) and the interactive runs.
+    reauth_required: bool | None = True
+    reauth_result: tuple[int | None, Outcome] = (0, Outcome.SUCCESS)
+    interactive: list[tuple[str, ...]] = field(default_factory=list)
+    on_reauth: object = None              # called with the argv after a successful interactive run
+    # Set by AppContext, as on CommandRunner: called when a scripted privileged result is sudo's refusal.
+    on_sudo_refused: object = None
 
     @property
     def is_root(self) -> bool:
@@ -58,11 +66,45 @@ class FakeRunner:
         scripted = self.responses.get(key)
         if scripted is None:
             return CommandResult(effective, 0, "", "", 1, Outcome.SUCCESS, privileged)
+        if (privileged and not self.root and scripted.outcome is Outcome.DENIED
+                and _sudo_refused(scripted.stderr)
+                and self.on_sudo_refused is not None):
+            self.on_sudo_refused()
         return CommandResult(effective, scripted.returncode, scripted.stdout, scripted.stderr,
                              scripted.duration_ms, scripted.outcome, privileged)
 
     def refresh_sudo_credentials(self) -> bool:
         return self.sudo_refresh_ok
+
+    def sudo_requires_password(self) -> bool | None:
+        return self.reauth_required
+
+    def list_sudo_rules(self, user: str) -> CommandResult:
+        """As CommandRunner.list_sudo_rules: checked by the same rule; answered from responses keyed
+        ("sudo", "-l", "-U", USER); a credentials refusal calls on_sudo_refused."""
+        from pyoctopus.core.command_rules import sudo_list
+        sudo_list(["-l", "-U", user])
+        key = ("sudo", "-l", "-U", user)
+        self.calls.append((key, True))
+        self.as_users.append(None)
+        argv = ("sudo", "-n", "-l", "-U", user)
+        scripted = self.responses.get(key)
+        if scripted is None:
+            return CommandResult(argv, 1, "", "", 1, Outcome.FAILURE, True)
+        if (not self.root and scripted.outcome is Outcome.DENIED
+                and _sudo_refused(scripted.stderr, credentials_only=True) and self.on_sudo_refused is not None):
+            self.on_sudo_refused()
+        return CommandResult(argv, scripted.returncode, scripted.stdout, scripted.stderr, scripted.duration_ms,
+                             scripted.outcome, True)
+
+    def run_reauthenticated(self, argv: Sequence[str]) -> CommandResult:
+        from pyoctopus.core.command_rules import INTERACTIVE_RULES
+        INTERACTIVE_RULES[argv[0]](list(argv[1:]))           # only the interactive shapes are answered
+        self.interactive.append(tuple(argv))
+        code, outcome = self.reauth_result
+        if outcome is Outcome.SUCCESS and self.on_reauth is not None:
+            self.on_reauth(tuple(argv))
+        return CommandResult(("sudo", "-k", "--", *argv), code, "", "", 1, outcome, True)
 
 
 ACCOUNT_COMMANDS = frozenset({"useradd", "usermod", "userdel", "gpasswd", "passwd", "chage", "chpasswd",
@@ -252,7 +294,8 @@ def useradd_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_pat
 
 @pytest.fixture
 def account_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_path: Path) -> dict:
-    """A stateful stand-in for passwd -S, chage -l, usermod, userdel and gpasswd on the FAKE account files.
+    """A stateful stand-in for passwd -S, chage -l, usermod, userdel, gpasswd, groupadd, groupdel and the
+    interactive 'sudo -k -- passwd -- USER' (which makes the password usable, "P") on the FAKE account files.
 
     state["password"][name] is "P"/"L"/"NP" (default "P"); state["expires"][name] is a date string such
     as "Jan 02, 1970" (default never). state["fail"][command] = (returncode, stderr, Outcome) makes that
@@ -286,7 +329,7 @@ def account_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_pat
     def run(argv, *, privileged=False, timeout=None, input_text=None, as_user=None):
         argv = list(argv)
         command = argv[0] if argv else ""
-        if command not in ("passwd", "chage", "usermod", "userdel", "gpasswd"):
+        if command not in ("passwd", "chage", "usermod", "userdel", "gpasswd", "groupadd", "groupdel"):
             return real_run(argv, privileged=privileged, timeout=timeout, input_text=input_text,
                             as_user=as_user)
         fake_runner.calls.append((tuple(argv), privileged))
@@ -303,6 +346,17 @@ def account_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_pat
         if command in state["fail"]:
             code, err, outcome = state["fail"][command]
             return result(argv, privileged, code, err=err, outcome=outcome)
+        if command in ("groupadd", "groupdel"):
+            from pyoctopus.core.command_rules import ARGUMENT_RULES
+            ARGUMENT_RULES[command](argv[1:])                        # only allowed shapes are answered
+            if command == "groupdel":
+                remove_lines(account_files["group"], argv[-1])
+                return result(argv, privileged)
+            gids = [int(line.split(":")[2]) for line in account_files["group"].read_text().splitlines() if line]
+            gid = max([g for g in gids if 1000 <= g <= 60000], default=999) + 1
+            with account_files["group"].open("a") as f:
+                f.write(f"{argv[-1]}:x:{gid}:\n")
+            return result(argv, privileged)
         if command == "gpasswd":                                     # gpasswd --delete USER GROUP
             set_member(argv[3], argv[2], False)
             return result(argv, privileged)
@@ -326,7 +380,12 @@ def account_sim(fake_runner: FakeRunner, account_files: dict[str, Path], tmp_pat
             shutil.rmtree(root / "home" / name, ignore_errors=True)
         return result(argv, privileged)
 
+    def passwd_set(argv):
+        state["calls"].append(("sudo", "-k", "--", *argv))
+        state["password"][argv[-1]] = "P"
+
     fake_runner.run = run
+    fake_runner.on_reauth = passwd_set
     (root / "home" / "bob").mkdir(parents=True, exist_ok=True)     # bob has a real (fake) home
     return state
 

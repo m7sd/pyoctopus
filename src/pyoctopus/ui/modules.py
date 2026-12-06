@@ -37,6 +37,7 @@ MODULES: tuple[ModuleInfo, ...] = (
         "Create users and modify supported account properties",
         "Lock and unlock accounts",
         "Add and remove supplementary group membership",
+        "Set passwords (after re-authenticating) and create or delete groups",
     )),
     ModuleInfo("4", "services", "Service Management", 5, (
         "List systemd services with active/enabled state",

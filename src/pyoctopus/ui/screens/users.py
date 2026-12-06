@@ -14,7 +14,14 @@ exact command, then AccountAdmin.execute, which re-checks the policy against fre
 * 'd' or Delete: delete the account (Stage 4.4). The operator must type the account name; removing
   the home directory is a separate opt-in that also needs the home path typed;
 * 'g' add to / remove from a supplementary group, 's' grant / revoke sudo-group membership (Stage 4.5);
-* 'k' list, add and remove SSH public keys in ~/.ssh/authorized_keys (Stage 4.6).
+* 'k' list, add and remove SSH public keys in ~/.ssh/authorized_keys (Stage 4.6);
+* 'p' set a password (Stage 8.2): after confirming, the TUI is suspended and 'sudo -k -- passwd -- USER'
+  runs on the real terminal. sudo asks for the administrator's own password first (cached credentials
+  are ignored), then passwd asks for the new one twice; PyOctopus never sees either. After creating a
+  user, PyOctopus offers to set its password the same way.
+
+On the Groups tab (Stage 8.2): 'c' create a group (groupadd), 'd' delete the selected group (groupdel,
+after typing its name).
 
 These per-account keys are listed in a hint line on the Users tab (and in '?' help) rather than in
 the footer, which must still fit 80 columns.
@@ -22,11 +29,12 @@ the footer, which must still fit 80 columns.
 
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, replace
 
 from rich.text import Text
-from textual.app import ComposeResult
+from textual.app import ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -50,12 +58,21 @@ from pyoctopus.context import AppContext
 from pyoctopus.core.command_rules import BLOCKED_GROUPS
 from pyoctopus.core.errors import DatabaseError, ValidationError
 from pyoctopus.core.results import ActionResult
-from pyoctopus.core.validators import MAX_ACCOUNT_NAME, MAX_GECOS_LENGTH, validate_gecos, validate_username
+from pyoctopus.core.validators import (
+    MAX_ACCOUNT_NAME,
+    MAX_GECOS_LENGTH,
+    validate_gecos,
+    validate_group_name,
+    validate_username,
+)
 from pyoctopus.services.account_policy import ADMIN_GROUPS, PRIVILEGED_GROUPS, SUDO_GROUP
 from pyoctopus.services.accounts import NOLOGIN_SHELLS, AccountSnapshot, LocalUser, PrivilegedRead
+from pyoctopus.services.group_admin import SUDO_NEEDED as GROUP_SUDO_NEEDED
+from pyoctopus.services.group_admin import GroupPlan, GroupPlanOutcome
 from pyoctopus.ui import format as fmt
 from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.services.user_admin import (
+    REAUTH_NOTE,
     RESERVED_NAMES,
     RESERVED_PREFIXES,
     STATE_ACTIONS,
@@ -72,7 +89,7 @@ from pyoctopus.services.user_admin import (
 from pyoctopus.services.ssh_keys import KeyListing, parse_public_key
 from pyoctopus.ui.errors import notify_result
 from pyoctopus.ui.screens.monitoring import LiveTable
-from pyoctopus.ui.widgets.dialogs import ConfirmDialog
+from pyoctopus.ui.widgets.dialogs import ConfirmDialog, InputDialog
 
 # Security-relevant columns first, so they are visible on an 80-column terminal without scrolling.
 USER_COLUMNS = ("User", "UID", "Type", "Password", "Expiry", "Primary", "Groups", "Home", "Shell")
@@ -82,13 +99,29 @@ NAME_WIDTH, GROUPS_WIDTH, HOME_WIDTH, SHELL_WIDTH, MEMBERS_WIDTH, NOTES_WIDTH = 
 PASSWORD_LABELS = {"P": ("usable", ""), "L": ("locked", "yellow"), "NP": ("no password", "red"),
                    "?": ("unrecognised", "yellow")}
 NEEDS_SUDO = "needs sudo"
-SUDO_NOTE = ("Group membership is not proof of effective sudo privileges: PyOctopus does not read "
-             "/etc/sudoers, where rules can be changed, restricted or granted to other users.")
+# Effective permissions (details): what membership of these groups lets an account do, worst first.
+GROUP_CAPABILITIES = {
+    "root": ("the root group: owns many system files", "red"),
+    "shadow": ("reads the password hashes in /etc/shadow", "red"),
+    "disk": ("raw access to the disks: equivalent to root", "red"),
+    "kmem": ("reads kernel memory: equivalent to root", "red"),
+    "docker": ("controls Docker: equivalent to root", "red"),
+    "lxd": ("controls LXD containers: equivalent to root", "red"),
+    "incus-admin": ("controls Incus containers: equivalent to root", "red"),
+    "libvirt": ("controls virtual machines and their disks: equivalent to root", "red"),
+    "sudo": ("may use sudo through the default rule (Sudo rules above show what is granted)", "yellow"),
+    "admin": ("may use sudo through the default rule (Sudo rules above show what is granted)", "yellow"),
+    "adm": ("reads the system logs in /var/log, which may hold sensitive data", "yellow"),
+    "systemd-journal": ("reads the full system journal", "yellow"),
+}
+SUDO_RULES_PENDING = "reading…"
 
 
 ACCOUNT_GROUP = "account-change"
-USER_ACTIONS = ("create_user", "account_state", "delete_user", "group_membership", "sudo_access", "ssh_keys")
-ACTION_HINT = "c new l lock d delete g groups s sudo k keys ⏎ details"   # 54 characters: fits 80 columns
+# Only on the Users tab. 'c' and 'd' work on both tabs (users, or groups on the Groups tab).
+USER_ACTIONS = ("account_state", "group_membership", "sudo_access", "ssh_keys", "set_password")
+ACTION_HINT = "c new p passwd l lock d del g grp s sudo k keys ⏎ info"   # 54 characters: fits 80 columns
+GROUP_HINT = "c new group  d delete group  / filter"
 PASSWORD_WORDS = {"P": "usable", "L": "locked", "NP": "no password", "?": "unrecognised"}
 
 
@@ -152,6 +185,7 @@ class AccountsView(LiveRefresh, Vertical):
         Binding("g", "group_membership", "Groups", show=False),
         Binding("s", "sudo_access", "Sudo access", show=False),
         Binding("k", "ssh_keys", "SSH keys", show=False),
+        Binding("p", "set_password", "Password", show=False),
         Binding("escape", "leave_filter", "List"),
     ]
     FILTERS = {"users": "#user-filter", "groups": "#group-filter"}
@@ -179,6 +213,7 @@ class AccountsView(LiveRefresh, Vertical):
                 yield Input(placeholder="/ Filter by name, UID, group or shell", id="user-filter", compact=True)
                 yield DetailsTable(id="users-table", cursor_type="row", zebra_stripes=True)
             with TabPane("Groups", id="tab-groups"):
+                yield Static(GROUP_HINT, id="group-actions", markup=False)
                 yield Input(placeholder="/ Filter by group, GID or member", id="group-filter", compact=True)
                 yield LiveTable(id="groups-table", cursor_type="row", zebra_stripes=True)
 
@@ -189,6 +224,22 @@ class AccountsView(LiveRefresh, Vertical):
     def invalidate_privileged(self) -> None:
         """Re-read password and expiry state on the next refresh (e.g. after sudo authentication)."""
         self._privileged_due = True
+
+    def privileges_changed(self) -> None:
+        """The sudo state changed (authenticated, or the credentials expired). Without sudo, the password
+        and expiry values read earlier are dropped at once, so they are never shown as current."""
+        self.invalidate_privileged()
+        if not self.ctx.sudo_available:
+            self._forget_privileged()
+            if self.snapshot is not None:
+                self._render_users()
+                self._render_status()
+        self.refresh_now()          # no-op unless the view is visible; otherwise read when next shown
+
+    def _forget_privileged(self) -> None:
+        self._passwords = PrivilegedRead(error=self.ctx.accounts.password_states(False).error)
+        self._expiry = {}
+        self._privileged_sudo = False
 
     # ---- worker thread
 
@@ -208,7 +259,11 @@ class AccountsView(LiveRefresh, Vertical):
 
     def apply(self, data: AccountsData) -> None:
         self.snapshot = data.snapshot
-        if data.passwords is not None:
+        if data.passwords is not None and data.sudo and not self.ctx.sudo_available:
+            # sudo expired while these were read (some reads were refused): show none of them as current.
+            self._forget_privileged()
+            self._privileged_due = True
+        elif data.passwords is not None:
             self._passwords, self._expiry = data.passwords, data.expiry or {}
             self._privileged_due, self._privileged_sudo = False, data.sudo
         self._render_users()
@@ -323,7 +378,15 @@ class AccountsView(LiveRefresh, Vertical):
         if event.data_table.id == "users-table" and self.snapshot is not None:
             user = self.snapshot.user(str(event.row_key.value))
             if user is not None:
-                self.app.push_screen(UserDetailsScreen(self._details(user)))
+                self.app.push_screen(self._details_screen(user))
+
+    def _details_screen(self, user: LocalUser) -> UserDetailsScreen:
+        """The details modal. With sudo, the effective sudo rules are read in a thread once it is open."""
+        accounts, name = self.ctx.accounts, user.name
+        render = lambda rules: self._details(user, rules)          # noqa: E731
+        if not self.ctx.sudo_available:
+            return UserDetailsScreen(render, accounts.sudo_rules(name, False))
+        return UserDetailsScreen(render, None, load=lambda: accounts.sudo_rules(name, True))
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action in USER_ACTIONS:
@@ -409,8 +472,12 @@ class AccountsView(LiveRefresh, Vertical):
         if not confirmed:
             self._record_cancelled(plan)
             return
+        if plan.action == "password_set":
+            self._run_password(plan)
+            return
         admin = self.ctx.account_admin
-        self._in_worker(lambda: admin.execute(plan), self._change_done)
+        then = (lambda result: self._created(plan, result)) if plan.action == "create" else self._change_done
+        self._in_worker(lambda: admin.execute(plan), then)
 
     def _record_cancelled(self, plan: AccountPlan) -> None:
         self._account_busy = False
@@ -433,6 +500,9 @@ class AccountsView(LiveRefresh, Vertical):
     # ---- create a user (Stage 4.3)
 
     def action_create_user(self) -> None:
+        if self.tab == "groups":
+            self._create_group()
+            return
         if not self._ready_for_change(SUDO_REQUIRED):
             return
         if not self.snapshot.shells:
@@ -467,6 +537,107 @@ class AccountsView(LiveRefresh, Vertical):
                  f"Login shell: {plan.login_shell}",
                  f"Comment: {plan.comment or '(none)'}", "", *plan.warnings]
         return ConfirmDialog("Create user", "\n".join(lines), command=self._command(plan), confirm_label="Confirm")
+
+    def _created(self, plan: AccountPlan, result: ActionResult) -> None:
+        self._change_done(result)
+        if not result.ok:
+            return
+        dialog = ConfirmDialog("Set a password?", "\n".join([
+            f"'{plan.username}' was created without a password, so it cannot log in with one yet.",
+            "Set a password now?", "", REAUTH_NOTE]), confirm_label="Set password")
+        self.app.push_screen(dialog, lambda ok: self._start_password(plan.username) if ok else None)
+
+    # ---- set a password (Stage 8.2): sudo asks for the administrator's own password first
+
+    def action_set_password(self) -> None:
+        if not self._ready_for_change(SUDO_NEEDED) or (name := self._selected_user()) is None:
+            return
+        self._start_password(name)
+
+    def _start_password(self, name: str) -> None:
+        if not self._ready_for_change(SUDO_NEEDED):
+            return
+        admin = self.ctx.account_admin
+        self._in_worker(lambda: admin.plan_password(name), self._password_plan_ready)
+
+    def _password_plan_ready(self, outcome: PlanOutcome) -> None:
+        if outcome.plan is None:
+            self._refused(outcome)
+            return
+        plan = outcome.plan
+        dialog = ConfirmDialog("Set password", "\n".join([f"Set a new password for '{plan.username}'?", "",
+                                                         *plan.warnings]),
+                               command=plan.audit_command, confirm_label="Continue")
+        self._confirm(plan, dialog)
+
+    def _run_password(self, plan: AccountPlan) -> None:
+        """On the UI thread: the TUI is suspended so sudo and passwd can use the real terminal."""
+        admin = self.ctx.account_admin
+        try:
+            with self.app.suspend():
+                print(f"PyOctopus: setting the password of '{plan.username}'.")
+                print("First, sudo asks for YOUR password (to confirm it is you).")
+                print(f"Then passwd asks for the new password of '{plan.username}' twice. "
+                      "PyOctopus never sees either password.")
+                result = admin.execute(plan)
+        except SuspendNotSupported:
+            self._account_busy = False
+            self.app.notify(f"Cannot suspend the interface here; nothing was run. Set the password in a terminal "
+                            f"with 'sudo passwd -- {plan.username}'.", severity="error", markup=False)
+            return
+        self._change_done(result)
+
+    # ---- groups (Stage 8.2): create and delete, on the Groups tab
+
+    def _create_group(self) -> None:
+        if not self._ready_for_change(GROUP_SUDO_NEEDED):
+            return
+        dialog = InputDialog("New group", "Group name (lowercase letters, digits, '-' and '_'; at most 32):",
+                             placeholder="e.g. developers", validator=validate_group_name)
+        self.app.push_screen(dialog, self._group_name_entered)
+
+    def _group_name_entered(self, name: str | None) -> None:
+        if not name:                        # closed: nothing planned, nothing to audit
+            return
+        admin = self.ctx.group_admin
+        self._in_worker(lambda: admin.plan_create(name), self._group_plan_ready)
+
+    def _delete_group(self) -> None:
+        if not self._ready_for_change(GROUP_SUDO_NEEDED):
+            return
+        name = _selected_key(self.query_one("#groups-table", DataTable))
+        if name is None:
+            self.app.notify("Select a group in the list first.", severity="warning")
+            return
+        admin = self.ctx.group_admin
+        self._in_worker(lambda: admin.plan_delete(name), self._group_plan_ready)
+
+    def _group_plan_ready(self, outcome: GroupPlanOutcome) -> None:
+        if outcome.plan is None:
+            self._refused(outcome)
+            return
+        plan = outcome.plan
+        command = list(plan.argv) if self.ctx.runner.is_root else plan.audit_command
+        if plan.typed_confirmation:
+            dialog = DeleteGroupDialog(plan, command)
+        else:
+            dialog = ConfirmDialog("Create group", "\n".join([f"Create the group '{plan.name}'?", "",
+                                                             *plan.warnings]),
+                                   command=command, confirm_label="Confirm")
+        self.app.push_screen(dialog, lambda ok: self._group_confirmed(plan, ok))
+
+    def _group_confirmed(self, plan: GroupPlan, confirmed: bool | None) -> None:
+        admin = self.ctx.group_admin
+        if not confirmed:
+            self._account_busy = False
+            try:
+                admin.record_cancelled(plan)
+                self.app.notify(f"{plan.audit_action} {plan.name} cancelled; nothing was run.")
+            except DatabaseError as exc:
+                self.app.notify(f"Cancelled; nothing was run. The cancellation could not be audited: {exc}",
+                                severity="error", markup=False)
+            return
+        self._in_worker(lambda: admin.execute(plan), self._change_done)
 
     # ---- lock / unlock / disable / enable (Stage 4.4)
 
@@ -509,6 +680,9 @@ class AccountsView(LiveRefresh, Vertical):
     # ---- delete (Stage 4.4)
 
     def action_delete_user(self) -> None:
+        if self.tab == "groups":
+            self._delete_group()
+            return
         if not self._ready_for_change(SUDO_NEEDED) or (name := self._selected_user()) is None:
             return
         admin = self.ctx.account_admin
@@ -633,7 +807,8 @@ class AccountsView(LiveRefresh, Vertical):
 
     # ---- details
 
-    def _details(self, user: LocalUser) -> Text:
+    def _details(self, user: LocalUser, sudo_rules: PrivilegedRead | None = None) -> Text:
+        """``sudo_rules``: the result of AccountReader.sudo_rules, or None while it is being read."""
         snap = self.snapshot
         human = snap.is_human(user)
         primary = snap.primary_group(user)
@@ -658,10 +833,6 @@ class AccountsView(LiveRefresh, Vertical):
              f"system account (outside UID {low}-{high})")
         line("Primary group", primary.name if primary else Text(f"GID {user.gid} has no group entry", "yellow"))
         line("Supplementary groups", ", ".join(supplementary) or "—")
-        admin = [g for g in snap.groups_of(user.name) if g in ADMIN_GROUPS]
-        if admin:
-            line("Administrative groups", ", ".join(admin))
-            text.append_text(Text(SUDO_NOTE + "\n", "dim"))
         password, expiry = self._password_cell(user), self._expiry_cell(user)
         line("Password", password)
         line("Account expiry", expiry)
@@ -670,7 +841,32 @@ class AccountsView(LiveRefresh, Vertical):
             text.append_text(Text("This is the account running PyOctopus.\n", "dim"))
         if self._passwords.error:
             text.append_text(fmt.plain(self._passwords.error + "\n", "dim"))
+        text.append("\nEffective permissions\n", "bold underline")
+        line("Sudo rules", _sudo_rules_text(sudo_rules))
+        line("Group capabilities", _capabilities_text(snap.groups_of(user.name)))
+        line("Can authenticate", self._authentication_note(user, password.plain, expiry.plain))
         return text
+
+    def _authentication_note(self, user: LocalUser, password: str, expiry: str) -> Text:
+        """Whether a locked password or an expired account currently stops this account authenticating."""
+        if password == NEEDS_SUDO:
+            return Text("unknown: the password and expiry state need sudo (press 'a')", "dim")
+        if expiry.startswith("expired"):
+            note = Text("no: the account has expired, so every login is refused (password, SSH keys), and su "
+                        "and sudo fail", "red")
+        elif password in ("unavailable", "unrecognised", "not listed") or expiry in ("unavailable", "not read"):
+            return Text("unknown: the password or expiry state could not be read", "yellow")
+        elif password == "locked":
+            note = Text("not with a password: it is locked, so password logins, su to it and its sudo fail; "
+                        "SSH key logins still work", "yellow")
+        elif password == "no password":
+            note = Text("no password is set: password logins and its sudo fail (or, with PAM's nullok, may "
+                        "need none at all); set one with 'p'", "red")
+        else:
+            note = Text("yes: its password works for logins, su and sudo", "green")
+        if user.shell in NOLOGIN_SHELLS:
+            note.append(f"; its login shell is {user.shell}, so interactive logins end at once", "dim")
+        return note
 
     def _account_state(self, user: LocalUser, password: str, expiry: str) -> Text:
         if password in (NEEDS_SUDO, "unavailable") or expiry in (NEEDS_SUDO, "unavailable", "not read"):
@@ -909,6 +1105,54 @@ class DeleteChoice:
     remove_home: bool
 
 
+class DeleteGroupDialog(ModalScreen[bool]):
+    """Typed confirmation for deleting a group: Delete stays disabled until the name is typed exactly."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, plan: GroupPlan, command: list[str]) -> None:
+        super().__init__()
+        self._plan = plan
+        self._command = command
+
+    def compose(self) -> ComposeResult:
+        name = self._plan.name
+        with Vertical(classes="dialog dialog-danger"):
+            yield Label(fmt.sanitize(f"Delete group '{name}' (GID {self._plan.gid})"), classes="dialog-title",
+                        markup=False)
+            with VerticalScroll(classes="dialog-body"):
+                yield Static("\n".join(self._plan.warnings), markup=False)
+            yield Label(f"Type the group name '{name}' to confirm:", markup=False)
+            yield Input(id="confirm-group", compact=True, max_length=32)
+            yield Static("Command: " + fmt.sanitize(shlex.join(self._command)), classes="dialog-command",
+                         markup=False)
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Confirm Delete", id="confirm", variant="error", disabled=True)
+                yield Button("Cancel", id="cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#confirm-group", Input).focus()
+
+    def _valid(self) -> bool:
+        return self.query_one("#confirm-group", Input).value == self._plan.name
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.query_one("#confirm", Button).disabled = not self._valid()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self._valid():
+            self.dismiss(True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "confirm" and self._valid():
+            self.dismiss(True)
+        elif event.button.id == "cancel":
+            self.dismiss(False)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class DeleteUserDialog(ModalScreen[DeleteChoice]):
     """Typed confirmation for deletion. Confirm Delete stays disabled until the account name is typed
     exactly; removing the home directory is an opt-in that also needs the home path typed."""
@@ -1063,28 +1307,86 @@ class CreateUserDialog(ModalScreen[CreateRequest | None]):
 
 
 class UserDetailsScreen(ModalScreen[None]):
-    BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
+    """Read-only account details. ``render(sudo_rules)`` builds the text; ``load`` (if given) reads the
+    sudo rules in a thread after the modal opens, and the text is re-rendered when they arrive."""
 
-    def __init__(self, content: Text) -> None:
+    BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
+    LOAD_GROUP = "details-sudo-rules"
+
+    def __init__(self, render, sudo_rules: PrivilegedRead | None, load=None) -> None:
         super().__init__()
-        self._content = content
+        self._details_text = render
+        self.sudo_rules = sudo_rules
+        self._load_rules = load
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog help-dialog"):
             yield Label("Account details (read-only)", classes="dialog-title", markup=False)
             with VerticalScroll(id="details-body"):
-                yield Static(self._content, id="details-text")
+                yield Static(self._details_text(self.sudo_rules), id="details-text")
             with Horizontal(classes="dialog-buttons"):
                 yield Button("Close", id="close", variant="primary")
 
     def on_mount(self) -> None:
         self.query_one("#close", Button).focus()
+        if self._load_rules is not None:
+            self.run_worker(self._load_rules, name=self.LOAD_GROUP, group=self.LOAD_GROUP, thread=True,
+                            exit_on_error=False)
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.worker.group != self.LOAD_GROUP:
+            return
+        if event.state is WorkerState.SUCCESS:
+            self.sudo_rules = event.worker.result
+        elif event.state is WorkerState.ERROR:
+            self.sudo_rules = PrivilegedRead(error=f"reading the sudo rules failed: {event.worker.error}")
+        else:
+            return
+        self.query_one("#details-text", Static).update(self._details_text(self.sudo_rules))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(None)
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+def _sudo_rules_text(read: PrivilegedRead | None) -> Text:
+    if read is None:
+        return Text(SUDO_RULES_PENDING, "dim")
+    if read.error:
+        return fmt.plain(read.error, "dim" if read.error.startswith(NEEDS_SUDO) else "yellow")
+    rules = read.values["rules"]
+    if not rules.allowed:
+        return Text("none: sudo refuses this account on this host")
+    if not rules.rules:
+        return Text("allowed, but sudo listed no rules", "yellow")
+    text = Text("verified with sudo -l", "dim")
+    for rule in rules.rules:
+        text.append("\n  • ")
+        text.append_text(fmt.plain(rule, "yellow" if "NOPASSWD" in rule else ""))
+        if _FULL_ADMIN.fullmatch(fmt.sanitize(rule)):
+            text.append("  (any command as any user: full administrator)", "red")
+        elif "NOPASSWD" in rule:
+            text.append("  (without a password)", "yellow")
+    return text
+
+
+# "(ALL) ALL", "(ALL : ALL) ALL", "(ALL:ALL) NOPASSWD: ALL"
+_FULL_ADMIN = re.compile(r"\(ALL(?:\s*:\s*ALL)?\)\s+(?:NOPASSWD:\s*)?ALL")
+
+
+def _capabilities_text(groups) -> Text:
+    found = [g for g in GROUP_CAPABILITIES if g in groups]
+    if not found:
+        return Text("none of the sensitive groups", "dim")
+    text = Text()
+    for name in found:
+        description, style = GROUP_CAPABILITIES[name]
+        text.append("\n  • ")
+        text.append_text(fmt.plain(name, "bold"))
+        text.append(f": {description}", style)
+    return text
 
 
 def _selected_key(table: DataTable) -> str | None:

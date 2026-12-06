@@ -111,7 +111,7 @@ class UserActivityRepository:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    def add(self, *, audit_id: int, username: str, operation: str, group_name: str | None = None) -> int:
+    def add(self, *, audit_id: int, username: str | None, operation: str, group_name: str | None = None) -> int:
         return _insert(self.db, "user_activity", {
             "audit_id": audit_id, "username": username, "operation": operation, "group_name": group_name,
         })

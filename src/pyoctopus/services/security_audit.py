@@ -12,6 +12,14 @@ injectable ``root`` so tests use a fake tree. Checks, by category:
   A source with at least ``failed_ssh_attempts`` failures within ``failed_ssh_window_minutes`` is a
   brute-force source; a successful login from such a source is reported as a possible compromise.
   Detections are stored in security_events (idempotent per burst, via the fingerprint).
+* Local: failed password attempts on the machine itself (su, sudo, the text console, the login
+  screen, polkit) from the same log, or else the journal's auth/authpriv facilities
+  (``journalctl SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 …``). Each PAM "authentication failure" line is
+  one attempt; su's "FAILED SU" and sudo's "N incorrect password attempts" lines count only for
+  attempts without such a PAM line. SSH (counted above) and other network logins (a remote host in
+  rhost=) are left out. A user with at least ``failed_ssh_attempts`` failures within
+  ``failed_ssh_window_minutes`` is reported as WARN. These findings have no IP address, so they
+  cannot be blocked with 'b'; the remediation points to User & Access instead.
 * Network: UFW state (ufw.conf, and the live state with sudo), the default incoming policy
   (/etc/default/ufw), and listeners on all addresses (/proc/net/tcp, tcp6, udp, udp6) on sensitive
   ports.
@@ -34,13 +42,13 @@ import ipaddress
 import os
 import re
 import stat
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from pyoctopus.config import Thresholds
-from pyoctopus.core.command_rules import JOURNALCTL_SSH
+from pyoctopus.core.command_rules import JOURNALCTL_AUTH, JOURNALCTL_SSH
 from pyoctopus.core.results import Outcome
 from pyoctopus.core.runner import Runner
 from pyoctopus.db.repositories import SecurityEventRepository
@@ -78,12 +86,24 @@ _FAILED = re.compile(r"Failed (?:password|publickey|keyboard-interactive/pam|non
 _INVALID = re.compile(r"Invalid user (\S*) from (\S+) port (\d+)")
 _ACCEPTED = re.compile(r"Accepted \S+ for (\S+) from (\S+) port")
 _TRADITIONAL = re.compile(r"^([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) ")
+_PAM_FAILURE = re.compile(r"\bpam_\w+\(([^:()\s]+):auth\): authentication failure;(.*)$")
+_FAILED_SU = re.compile(r"\bsu(?:\[\d+\])?: FAILED SU \(to (\S+)\) (\S+) on ")
+_SUDO_INCORRECT = re.compile(r"\bsudo(?:\[\d+\])?: +(\S+) : (\d+) incorrect password attempts?\b")
+_PAM_FIELD = re.compile(r"(\w+)=(\S*)")
+PAM_SERVICES = {"su-l": "su", "sudo-i": "sudo"}            # PAM service name -> the program
+LOGIN_SCREENS = ("gdm", "lightdm", "sddm", "xdm")
+# A su / sudo message is the same attempt as a PAM failure logged up to this long before it.
+SAME_ATTEMPT = dt.timedelta(minutes=5)
+ROTATED_NOTE = "Rotated logs (auth.log.1 …) are not read; older events are not counted."
+LOG_ACCESS_FIX = ("Add the administrator to the adm group: sudo usermod --append --groups adm <user> "
+                  "(log in again afterwards), or authenticate sudo with 'a'.")
+NO_ADDRESS = "Local attempts have no IP address, so 'b' (block IP) does not apply."
 
 
 @dataclass(frozen=True)
 class Finding:
     id: str
-    category: str            # SSH, Network, Accounts, Kernel, System
+    category: str            # SSH, Local, Network, Accounts, Kernel, System
     check: str
     severity: str            # FAIL, WARN, INFO, PASS
     value: str
@@ -92,6 +112,8 @@ class Finding:
     remediation: str = ""
     # Offending source addresses (canonical IPs), most relevant first, for blocking them (Stage 7.2).
     source_ips: tuple[str, ...] = ()
+    # False for findings about local logins: there is no address, so 'b' refuses instead of prompting.
+    blockable: bool = True
 
 
 @dataclass(frozen=True)
@@ -122,6 +144,18 @@ class LoginEvents:
     users: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     accepted: dict[str, list[tuple[dt.datetime, str]]] = field(default_factory=lambda: defaultdict(list))
     note: str | None = None
+
+
+@dataclass(frozen=True)
+class LocalFailure:
+    time: dt.datetime
+    service: str             # su, sudo, login, gdm-password, polkit-1 …
+    source: str              # the user who tried, or "(login screen)" / "(text console)" / "(unknown)"
+    target: str              # the account whose password was tried
+
+    @property
+    def pair(self) -> str:
+        return self.source if self.source == self.target else f"{self.source} -> {self.target}"
 
 
 # --------------------------------------------------------------------------- pure parsers
@@ -212,6 +246,44 @@ def parse_ssh_log(lines, now: dt.datetime, hours: int = 24) -> LoginEvents:
     return events
 
 
+def _anonymous(service: str) -> str:
+    if service.startswith(LOGIN_SCREENS):
+        return "(login screen)"
+    return "(text console)" if service == "login" else "(unknown)"
+
+
+def parse_local_auth_log(lines, now: dt.datetime, hours: int = 24) -> list[LocalFailure]:
+    """Failed local password attempts of the last ``hours``, oldest first (see the module docstring)."""
+    since = now - dt.timedelta(hours=hours)
+    pam: list[LocalFailure] = []
+    reported: list[tuple[LocalFailure, int]] = []         # su / sudo's own messages: (event, attempts)
+    for line in lines:
+        if not ("authentication failure" in line or "FAILED SU" in line or "incorrect password attempt" in line):
+            continue
+        stamp = parse_log_time(line, now)
+        if stamp is None or stamp < since:
+            continue
+        if match := _PAM_FAILURE.search(line):
+            service = PAM_SERVICES.get(match.group(1), match.group(1))
+            fields = dict(_PAM_FIELD.findall(match.group(2)))
+            if service.startswith("sshd") or fields.get("rhost"):
+                continue                                    # SSH, or another network login
+            source = fields.get("ruser") or fields.get("logname") or _anonymous(service)
+            pam.append(LocalFailure(stamp, service, source, fields.get("user") or "(unknown)"))
+        elif match := _FAILED_SU.search(line):
+            reported.append((LocalFailure(stamp, "su", match.group(2), match.group(1)), 1))
+        elif match := _SUDO_INCORRECT.search(line):
+            reported.append((LocalFailure(stamp, "sudo", match.group(1), match.group(1)), int(match.group(2))))
+    failures = list(pam)
+    used: set[int] = set()
+    for event, attempts in reported:
+        same = [i for i, p in enumerate(pam) if i not in used and (p.service, p.source, p.target) ==
+                (event.service, event.source, event.target) and event.time - SAME_ATTEMPT <= p.time <= event.time]
+        used.update(same[:attempts])
+        failures.extend([event] * max(0, attempts - len(same)))
+    return sorted(failures, key=lambda f: f.time)
+
+
 def _is_ip(text: str) -> bool:
     try:
         ipaddress.ip_address(text)
@@ -222,9 +294,15 @@ def _is_ip(text: str) -> bool:
 
 def brute_force_sources(events: LoginEvents, attempts: int, window_minutes: int) -> dict[str, tuple[int, dt.datetime]]:
     """{ip: (most failures in any window, start of that burst)} for sources reaching the threshold."""
+    return bursts(events.failures, attempts, window_minutes)
+
+
+def bursts(failures: dict[str, list[dt.datetime]], attempts: int,
+           window_minutes: int) -> dict[str, tuple[int, dt.datetime]]:
+    """{key: (most failures in any window, start of that burst)} for keys reaching the threshold."""
     window = dt.timedelta(minutes=window_minutes)
     found = {}
-    for ip, times in events.failures.items():
+    for ip, times in failures.items():
         times = sorted(times)
         best, best_start, start = 0, None, 0
         for end in range(len(times)):
@@ -276,9 +354,16 @@ class SecurityScanner:
         # The whole scan is inside the audit record, so a scan that fails part-way is audited as an error.
         with self.audit.record(module="security", action="security.scan", target="local host",
                                privileged=sudo) as entry:
-            findings = (self._ssh_settings(sudo, notes) + self._ssh_logins(sudo, notes) + self._network(sudo)
-                        + self._accounts() + self._kernel() + self._system())
+            authlog = self._read("/var/log/auth.log")
+            findings = (self._ssh_settings(sudo, notes) + self._ssh_logins(sudo, notes, authlog)
+                        + self._local_logins(sudo, notes, authlog) + self._network(sudo) + self._accounts()
+                        + self._kernel() + self._system())
             findings = [replace(f, remediation="") if f.severity == "PASS" else f for f in findings]
+            if sudo and not self.sudo_available():
+                # sudo refused a command of this scan: its credentials expired while it ran.
+                sudo = False
+                notes.append("sudo credentials expired during the scan, so some checks used the configuration "
+                             "files. Press 'a', then 'r', for a complete scan.")
             order = {s: i for i, s in enumerate(SEVERITIES)}
             findings.sort(key=lambda f: (order[f.severity], f.category, f.check))
             result = ScanResult(tuple(findings), self.now().isoformat(timespec="seconds"), sudo, tuple(notes),
@@ -379,31 +464,30 @@ class SecurityScanner:
 
     # ---- SSH login monitoring
 
-    def _login_lines(self, sudo: bool) -> tuple[list[str] | None, str | None, str | None]:
-        """(lines, source, note). Prefers /var/log/auth.log, then the journal."""
-        text = self._read("/var/log/auth.log")
-        if text is not None:
-            return (text.splitlines(), "authlog",
-                    "Rotated logs (auth.log.1 …) are not read; older events are not counted.")
-        result = self.runner.run(["journalctl", *JOURNALCTL_SSH], timeout=20)
+    def _login_lines(self, sudo: bool, authlog: str | None,
+                     shape: tuple[str, ...] = JOURNALCTL_SSH) -> tuple[list[str] | None, str | None, str | None]:
+        """(lines, source, note). Prefers /var/log/auth.log (``authlog``, read once per scan), then the
+        journal (``shape``: the SSH units, or the auth facilities), unprivileged and then with sudo."""
+        if authlog is not None:
+            return authlog.splitlines(), "authlog", ROTATED_NOTE
+        result = self.runner.run(["journalctl", *shape], timeout=20)
         lines = result.stdout.splitlines() if result.ok else []
         if (not lines or "insufficient permissions" in result.stderr.lower()) and sudo:
-            result = self.runner.run(["journalctl", *JOURNALCTL_SSH], privileged=True, timeout=20)
+            result = self.runner.run(["journalctl", *shape], privileged=True, timeout=20)
             lines = result.stdout.splitlines() if result.ok else []
         if result.ok:
             return lines, "journal", None
-        return None, None, ("No SSH log could be read: /var/log/auth.log is unreadable (join the adm group) and "
-                            "the journal needs the systemd-journal group or sudo.")
+        what = "SSH" if shape == JOURNALCTL_SSH else "authentication"
+        return None, None, (f"No {what} log could be read: /var/log/auth.log is unreadable (join the adm group) "
+                            "and the journal needs the systemd-journal group or sudo.")
 
-    def _ssh_logins(self, sudo: bool, notes: list[str]) -> list[Finding]:
-        lines, source, note = self._login_lines(sudo)
+    def _ssh_logins(self, sudo: bool, notes: list[str], authlog: str | None) -> list[Finding]:
+        lines, source, note = self._login_lines(sudo, authlog)
         if note:
             notes.append(note)
         if lines is None:
             return [Finding("ssh.logins", "SSH", "Failed SSH logins (24 h)", "INFO", "unavailable", "-",
-                            "Login monitoring needs read access to the SSH log.",
-                            "Add the administrator to the adm group: sudo usermod --append --groups adm <user> "
-                            "(log in again afterwards), or authenticate sudo with 'a'.")]
+                            "Login monitoring needs read access to the SSH log.", LOG_ACCESS_FIX)]
         now = self.now()
         events = parse_ssh_log(lines, now)
         total = sum(len(t) for t in events.failures.values())
@@ -448,6 +532,69 @@ class SecurityScanner:
                                     + (" Check the account's recent activity and change its password." if compromised
                                        else ""),
                                     source_ips=ips))
+        return findings
+
+    # ---- local login monitoring (su, sudo, console, login screen)
+
+    def _local_logins(self, sudo: bool, notes: list[str], authlog: str | None) -> list[Finding]:
+        lines, source, note = self._login_lines(sudo, authlog, JOURNALCTL_AUTH)
+        if lines is not None and note and note not in notes:     # unreadable: the finding says so
+            notes.append(note)
+        check = "Failed local logins (24 h)"
+        if lines is None:
+            return [Finding("local.failed_logins", "Local", check, "INFO", "unavailable", "-",
+                            "Monitoring su, sudo and console logins needs read access to the authentication log.",
+                            LOG_ACCESS_FIX, blockable=False)]
+        failures = parse_local_auth_log(lines, self.now())
+        pairs = Counter(f.pair for f in failures)
+        shown = ", ".join(f"{pair} ({n})" for pair, n in sorted(pairs.items(), key=lambda i: (-i[1], i[0]))[:3])
+        by_user: dict[str, list[dt.datetime]] = defaultdict(list)
+        for f in failures:
+            by_user[f.source].append(f.time)
+        where = "/var/log/auth.log" if source == "authlog" else "the systemd journal"
+        rationale = ("Failed password attempts on this machine itself (su, sudo, the text console, the login screen), "
+                     f"not over SSH. Shown as 'user -> account tried'. Read from {where}.")
+        if failures:
+            services = Counter(f.service for f in failures)
+            rationale += " By program: " + ", ".join(f"{s} {n}" for s, n in sorted(services.items())) + "."
+        remediation = ("Usually typing mistakes. If an attempt was not made by the account's owner, find out who "
+                       "used it, then lock or disable it in User & Access (3): select the user and press 'l', or "
+                       f"'d' to delete it. {NO_ADDRESS}") if failures else ""
+        findings = [Finding("local.failed_logins", "Local", check, "INFO" if failures else "PASS",
+                            f"{len(failures)} by {len(by_user)} user(s)" + (f": {shown}" if shown else ""), "-",
+                            rationale, remediation, blockable=False)]
+        attempts, minutes = self.thresholds.failed_ssh_attempts, self.thresholds.failed_ssh_window_minutes
+        expected = f"no user with {attempts}+ failures within {minutes} min"
+        why = ("Many failed password attempts by one user in a short time indicate password guessing from inside "
+               "the host: a local user, or an account an attacker already controls, trying to become another "
+               "user or root.")
+        found = bursts(by_user, attempts, minutes)
+        for user, (count, start) in sorted(found.items()):
+            tried = sorted({f.target for f in failures if f.source == user})
+            self.events.add(source=source, event_type="local_auth_failures", severity="medium",
+                            event_time=start.isoformat(), username=user[:200], count=count,
+                            message=f"{count} failed local logins within {minutes} min; accounts tried: "
+                                    f"{', '.join(tried)}"[:500],
+                            fingerprint=f"local_auth:{user}:{start.isoformat()}")
+        check = "Repeated local failures (24 h)"
+        if not found:
+            findings.append(Finding("local.repeated_failures", "Local", check, "PASS", "none", expected, why,
+                                    blockable=False))
+            return findings
+        listed = ", ".join(f"{user} ({count} in {minutes} min)" for user, (count, _) in sorted(found.items()))
+        users = [u for u in sorted(found) if not u.startswith("(")]
+        if users:
+            first = users[0]
+            remediation = (f"Check what {first} is doing (who; last {first}; ps -u {first}). If it is not explained, "
+                           "lock or disable the account in User & Access (3): select it and press 'l', or 'd' to "
+                           "delete it.")
+        else:
+            tried = sorted({f.target for f in failures if f.source in found})
+            remediation = (f"Someone at this machine's console or login screen is guessing passwords (accounts "
+                           f"tried: {', '.join(tried)}). Check who has physical access; lock the account in User & "
+                           "Access (3) with 'l' if needed.")
+        findings.append(Finding("local.repeated_failures", "Local", check, "WARN", listed, expected, why,
+                                f"{remediation} {NO_ADDRESS}", blockable=False))
         return findings
 
     # ---- network
@@ -627,5 +774,5 @@ def matches(finding: Finding, query: str) -> bool:
                             (finding.severity, finding.category, finding.check, finding.value))
 
 
-__all__ = ["Finding", "ScanResult", "SecurityScanner", "brute_force_sources", "matches", "parse_listeners",
-           "parse_log_time", "parse_ssh_log", "parse_sshd_effective"]
+__all__ = ["Finding", "LocalFailure", "ScanResult", "SecurityScanner", "brute_force_sources", "bursts", "matches",
+           "parse_listeners", "parse_local_auth_log", "parse_log_time", "parse_ssh_log", "parse_sshd_effective"]

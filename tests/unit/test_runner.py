@@ -200,3 +200,85 @@ def test_real_runner_executes_allowlisted_true():
     """Runs the harmless 'true' binary for real to prove the default wiring works."""
     result = CommandRunner(["true"]).run(["true"])
     assert result.ok and result.returncode == 0
+
+
+# ---- Stage 8.2: re-authenticated interactive commands ('sudo -k -- passwd -- USER')
+
+PASSWD_ALLOWED = ("passwd", "true")
+
+
+def test_sudo_requires_password_probe():
+    rec = Recorder(returncode=1, stderr="sudo: a password is required\n")
+    runner = make_runner(rec, allowed=PASSWD_ALLOWED)
+    assert runner.sudo_requires_password() is True
+    argv, kwargs = rec.calls[0]
+    assert argv == ["sudo", "-n", "-k", "--", "true"] and kwargs["capture_output"] is True
+    assert kwargs["stdin"] is subprocess.DEVNULL and kwargs["shell"] is False and kwargs["timeout"] == 10
+    sudo_rs = Recorder(returncode=1, stderr="sudo: interactive authentication is required\n")
+    assert make_runner(sudo_rs).sudo_requires_password() is True
+
+
+@pytest.mark.parametrize("recorder, expected", [
+    (Recorder(returncode=0), False),                                    # NOPASSWD: sudo did not ask
+    (Recorder(returncode=1, stderr="something else\n"), None),
+    (Recorder(raises=subprocess.TimeoutExpired(["sudo"], 10)), None),
+    (Recorder(raises=OSError("boom")), None),
+])
+def test_sudo_requires_password_answers(recorder, expected):
+    assert make_runner(recorder).sudo_requires_password() is expected
+
+
+def test_sudo_requires_password_as_root_or_without_sudo():
+    rec = Recorder()
+    assert make_runner(rec, euid=0).sudo_requires_password() is False
+    assert make_runner(rec, which=lambda name, path=None: None).sudo_requires_password() is None
+    assert rec.calls == []
+
+
+def test_run_reauthenticated_is_attached_to_the_terminal():
+    rec = Recorder(returncode=0)
+    result = make_runner(rec, allowed=PASSWD_ALLOWED).run_reauthenticated(["passwd", "--", "alice"])
+    argv, kwargs = rec.calls[0]
+    assert argv == ["sudo", "-k", "--", "passwd", "--", "alice"]
+    assert "capture_output" not in kwargs and "input" not in kwargs and "stdin" not in kwargs   # the real tty
+    assert kwargs["shell"] is False and kwargs["env"]["PATH"] == SAFE_PATH and kwargs["timeout"] == 300
+    assert result.ok and result.privileged and result.argv == tuple(argv) and result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize("recorder, outcome", [
+    (Recorder(returncode=1), Outcome.FAILURE),
+    (Recorder(raises=subprocess.TimeoutExpired(["sudo"], 300)), Outcome.TIMEOUT),
+    (Recorder(raises=KeyboardInterrupt()), Outcome.CANCELLED),
+    (Recorder(raises=OSError("no tty")), Outcome.ERROR),
+])
+def test_run_reauthenticated_outcomes(recorder, outcome):
+    result = make_runner(recorder, allowed=PASSWD_ALLOWED).run_reauthenticated(["passwd", "--", "alice"])
+    assert result.outcome is outcome and not result.ok
+
+
+def test_run_reauthenticated_missing_commands():
+    result = make_runner(Recorder(), allowed=PASSWD_ALLOWED,
+                         which=lambda name, path=None: None).run_reauthenticated(["passwd", "--", "alice"])
+    assert result.outcome is Outcome.ERROR and "Command not found: sudo, passwd" in result.stderr
+
+
+@pytest.mark.parametrize("argv", [
+    [], ["passwd"], ["passwd", "alice"], ["passwd", "--", "root"], ["passwd", "--", "Alice"],
+    ["passwd", "--status", "--all"], ["passwd", "--", "alice", "extra"], ["passwd", "-d", "--", "alice"],
+    ["true"], ["systemctl", "--", "x"], ["/usr/bin/passwd", "--", "alice"], ["passwd", "--", "al\x00ice"],
+    ["passwd", "--", 7],
+])
+def test_run_reauthenticated_refuses_other_shapes(argv):
+    rec = Recorder()
+    with pytest.raises(CommandNotAllowed):
+        make_runner(rec, allowed=(*PASSWD_ALLOWED, "systemctl")).run_reauthenticated(argv)
+    assert rec.calls == []
+
+
+def test_run_reauthenticated_needs_the_allowlist_and_a_non_root_user():
+    rec = Recorder()
+    with pytest.raises(CommandNotAllowed):
+        make_runner(rec, allowed=("true",)).run_reauthenticated(["passwd", "--", "alice"])
+    with pytest.raises(CommandNotAllowed, match="root"):
+        make_runner(rec, euid=0, allowed=PASSWD_ALLOWED).run_reauthenticated(["passwd", "--", "alice"])
+    assert rec.calls == []

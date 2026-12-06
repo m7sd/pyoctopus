@@ -53,6 +53,12 @@ Stage 4.5 adds group membership and sudo access:
 * root, shadow, disk and kmem are never assigned; sudo/admin change only through the sudo action;
   revoking sudo from root, the session's account or the last known viable administrator is refused.
 
+Stage 8.2 adds setting a password (``plan_password``): ``sudo -k -- passwd -- USER`` runs attached to
+the real terminal while the TUI is suspended. ``-k`` makes sudo ignore cached credentials, so it asks
+for the administrator's own password every time (proving who is at the keyboard) before passwd asks
+for the new password twice. PyOctopus never sees, stores or logs either password. It is refused when
+sudo would not ask (NOPASSWD rules, or running as root), because the identity could not be confirmed.
+
 Stage 4.6 adds SSH public keys (services/ssh_keys.py, core/ssh_key_helper.py): the helper runs as
 the target user, adds one validated public key or removes one by fingerprint, and keeps every other
 line. Human accounts only; removing a key from the session's own account is refused (it could cut
@@ -99,6 +105,7 @@ AUDIT_ACTIONS = {
     "group_add": "user.group_add", "group_remove": "user.group_remove",
     "sudo_grant": "user.sudo_grant", "sudo_revoke": "user.sudo_revoke",
     "ssh_key_add": "user.ssh_key_add", "ssh_key_remove": "user.ssh_key_remove",
+    "password_set": "user.password_set",
 }
 KEY_ACTIONS = ("ssh_key_add", "ssh_key_remove")
 
@@ -121,8 +128,14 @@ STATE_ACTIONS = ("lock", "unlock", "disable", "enable")
 MEMBERSHIP_ACTIONS = ("group_add", "group_remove", "sudo_grant", "sudo_revoke")
 STATE_LABELS = {"lock": "Lock password", "unlock": "Unlock password", "disable": "Disable account",
                 "enable": "Enable account"}
-NO_PASSWORD_NOTE = ("No password is set: the account cannot log in with a password until an administrator "
-                    "sets one with 'sudo passwd <user>' (password setting is outside PyOctopus).")
+NO_PASSWORD_NOTE = ("No password is set yet: the account cannot log in with a password until one is set. "
+                    "You can set one right after creating it, or later with 'p' on the Users tab.")
+REAUTH_NOTE = ("To confirm it is you, sudo first asks for YOUR password (cached sudo credentials are ignored), "
+               "then passwd asks for the new password twice. PyOctopus never sees either password.")
+REAUTH_IMPOSSIBLE = ("sudo does not ask you for a password (a NOPASSWD rule, or PyOctopus runs as root), so "
+                     "PyOctopus cannot confirm it is you. Set the password in a terminal with 'sudo passwd -- {user}'.")
+REAUTH_UNKNOWN = ("Could not check whether sudo will ask for your password, so PyOctopus cannot confirm it is "
+                  "you. Set the password in a terminal with 'sudo passwd -- {user}'.")
 
 
 def nss_account_exists(name: str) -> bool:
@@ -288,6 +301,8 @@ class AccountPlan:
                 return helper_argv("add", self.expected_sha256)
             case "ssh_key_remove":
                 return helper_argv("remove", self.fingerprint, self.expected_sha256)
+            case "password_set":
+                return ("passwd", "--", self.username)
         raise AssertionError(self.action)
 
     @property
@@ -304,6 +319,8 @@ class AccountPlan:
         """What the audit trail records and the dialog shows: the helper's source is abbreviated."""
         if self.action in KEY_ACTIONS:
             return display_command(self.username, *self.argv[5:])
+        if self.action == "password_set":
+            return ["sudo", "-k", "--", *self.argv]          # -k: sudo asks for the administrator's password
         return ["sudo", "-n", "--", *self.argv]
 
     @property
@@ -408,6 +425,58 @@ class AccountAdmin:
         extra = {"unlock": ("Password logins work again (if a password is set).",),
                  "enable": ("Clears the expiry date. The password lock is not changed.",)}.get(action, ())
         return PlanOutcome(replace(plan, warnings=decision.warnings + extra), decision)
+
+    def plan_password(self, username: str) -> PlanOutcome:
+        """Set a password interactively (Stage 8.2); refused unless sudo will really ask who you are."""
+        if not self.sudo_available():
+            return PlanOutcome(None, Decision.refuse(SUDO_NEEDED))
+        try:
+            name = validate_username(username)
+        except ValidationError as exc:
+            return PlanOutcome(None, Decision.refuse(str(exc)))
+        plan = AccountPlan("password_set", name)
+        decision = self.current_decision(plan)
+        if not decision.allowed:
+            return PlanOutcome(None, decision)
+        if refusal := self._reauth_problem(name):
+            return PlanOutcome(None, Decision.refuse(refusal))
+        state = self.account_state(name)
+        if state.password is None:
+            return PlanOutcome(None, Decision.refuse(f"The password state of '{name}' could not be read: "
+                                                     f"{state.error}"))
+        notes = {"L": f"The password of '{name}' is locked: setting a new one also unlocks it.",
+                 "NP": f"'{name}' has no password yet."}
+        extra = [notes[state.password]] if state.password in notes else []
+        if state.expired:
+            extra.append(f"The account '{name}' is disabled (expired): it still cannot log in until it is enabled.")
+        return PlanOutcome(replace(plan, warnings=(*decision.warnings, *extra, REAUTH_NOTE)), decision)
+
+    def _reauth_problem(self, name: str) -> str | None:
+        required = self.runner.sudo_requires_password()
+        if required is True:
+            return None
+        return (REAUTH_IMPOSSIBLE if required is False else REAUTH_UNKNOWN).format(user=name)
+
+    def verify_password(self, plan: AccountPlan) -> dict:
+        state = self.reader.password_states(self.sudo_available())
+        status = state.values.get(plan.username) if state.error is None else None
+        return {"password": status.state if status else None, "error": state.error}
+
+    @staticmethod
+    def _password_report(plan: AccountPlan, found: dict, result) -> str | None:
+        if result.ok:
+            if found["error"]:
+                return f"The result could not be verified: {found['error']}"
+            if found["password"] != "P":
+                return (f"passwd succeeded, but verification found the password state is "
+                        f"{found['password'] or 'unknown'}, not usable (P).")
+            return None
+        if result.outcome is Outcome.CANCELLED:
+            return "Interrupted at the prompt. Nothing was retried."
+        if result.outcome is Outcome.TIMEOUT:
+            return "Nobody answered the prompts in time. Nothing was retried."
+        return ("sudo or passwd did not succeed (a wrong sudo password, new passwords that did not match, or one "
+                "the password policy rejected). Nothing was retried.")
 
     def plan_delete(self, username: str, remove_home: bool = False) -> PlanOutcome:
         """Delete an account; the home is kept unless ``remove_home`` (a separately confirmed opt-in)."""
@@ -703,7 +772,7 @@ class AccountAdmin:
 
     @staticmethod
     def _recorded_command(plan: AccountPlan) -> list[str] | tuple[str, ...]:
-        return plan.audit_command if plan.action in KEY_ACTIONS else plan.argv
+        return plan.audit_command if plan.action in (*KEY_ACTIONS, "password_set") else plan.argv
 
     @staticmethod
     def _key_details(plan: AccountPlan) -> dict:
@@ -730,9 +799,16 @@ class AccountAdmin:
                 entry.finish_outcome(Outcome.DENIED, "sudo is not authenticated; nothing was run.")
                 return ActionResult(False, "Not done: sudo is not authenticated (press 'a').", Outcome.DENIED,
                                     audit_id=entry.id)
+            if plan.action == "password_set" and (refusal := self._reauth_problem(plan.username)):
+                entry.finish_outcome(Outcome.DENIED, refusal)
+                return ActionResult(False, f"Not done: {refusal}", Outcome.DENIED, audit_id=entry.id)
             try:
-                result = self.runner.run(list(plan.argv), privileged=True, as_user=plan.run_as,
-                                         input_text=plan.stdin)                       # never retried
+                if plan.action == "password_set":
+                    # Attached to the terminal (the caller suspended the TUI); nothing is captured.
+                    result = self.runner.run_reauthenticated(list(plan.argv))        # never retried
+                else:
+                    result = self.runner.run(list(plan.argv), privileged=True, as_user=plan.run_as,
+                                             input_text=plan.stdin)                   # never retried
             except CommandNotAllowed as exc:
                 entry.finish_outcome(Outcome.ERROR, str(exc))
                 return ActionResult(False, f"Not done: {exc}", Outcome.ERROR, audit_id=entry.id)
@@ -756,6 +832,9 @@ class AccountAdmin:
             elif plan.action in KEY_ACTIONS:
                 found = self.verify_keys(plan)
                 report = self._key_report(plan, found, result.ok)
+            elif plan.action == "password_set":
+                found = self.verify_password(plan)
+                report = self._password_report(plan, found, result)
             message = None if result.ok and report is None else " ".join(
                 part for part in ((None if result.ok else detail), report) if part)
             details = {"verification": found} if found else {}
@@ -764,7 +843,7 @@ class AccountAdmin:
             if plan.action in KEY_ACTIONS:
                 details.update(self._key_details(plan))
             entry.finish(result, message=message, details=details or None,
-                         command=plan.audit_command if plan.action in KEY_ACTIONS else None)
+                         command=plan.audit_command if plan.action in (*KEY_ACTIONS, "password_set") else None)
         if result.ok:
             text = f"{plan.audit_action} {plan.target}: done."
             return ActionResult(True, f"{text} {report}" if report else text, Outcome.SUCCESS,

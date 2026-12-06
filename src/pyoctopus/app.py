@@ -8,6 +8,7 @@ from pathlib import Path
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal
+from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import ContentSwitcher, Footer, Header, Label, ListItem, ListView, Static
 
@@ -31,6 +32,9 @@ from pyoctopus.ui.widgets.brand import NAME, TAGLINE
 from pyoctopus.ui.widgets.help import HelpScreen
 
 log = logging.getLogger(__name__)
+
+SUDO_EXPIRED = ("sudo refused a command: the cached credentials expired or were revoked. Press 'a' to "
+                "authenticate again.")
 
 LIVE_VIEWS = {"dashboard": DashboardView, "monitoring": MonitoringView, "users": AccountsView,
               "services": ServicesView, "firewall": FirewallView, "security": SecurityView,
@@ -68,6 +72,7 @@ class PyOctopusApp(App):
     def __init__(self, context: AppContext) -> None:
         super().__init__()
         self.ctx = context
+        self._authenticating = False        # 'a' checks sudo itself: a refusal there is not an expiry
 
     def _handle_exception(self, error: Exception) -> None:
         # Textual catches every uncaught exception (handlers, timers, workers) here,
@@ -97,6 +102,7 @@ class PyOctopusApp(App):
         yield Footer(compact=True, show_command_palette=False)  # Ctrl+P still works; listed in help (?)
 
     def on_mount(self) -> None:
+        self.ctx.sudo_lost_listeners.append(self._sudo_lost)
         # Start in the module menu with the Dashboard open: no splash screen to wait through.
         self.query_one("#nav", ListView).focus()
         self._activate_live_views(MODULES[0].id)
@@ -104,6 +110,10 @@ class PyOctopusApp(App):
             if check.status != "ok":
                 self.notify(check.message, title="Preflight", markup=False,
                             severity="error" if check.status == "error" else "warning")
+
+    def on_unmount(self) -> None:
+        if self._sudo_lost in self.ctx.sudo_lost_listeners:
+            self.ctx.sudo_lost_listeners.remove(self._sudo_lost)
 
     def banner_text(self) -> str:
         p = self.ctx.privileges
@@ -192,15 +202,41 @@ class PyOctopusApp(App):
                 return
             entry.finish_outcome(Outcome.SUCCESS if ok else Outcome.DENIED,
                                  None if ok else "sudo authentication failed or was cancelled.")
-        self.ctx.set_sudo_cached(ok and sudo_credentials_cached(runner))
-        self.refresh_banner()
-        self.query_one(DashboardView).refresh_now()
-        accounts = self.query_one(AccountsView)
-        accounts.invalidate_privileged()
-        accounts.refresh_now()          # no-op unless the view is visible; otherwise read when next shown
-        self.query_one(FirewallView).refresh_now()
-        self.query_one(SecurityView).invalidate()       # sshd -T and the live firewall state need sudo
+        self._authenticating = True
+        try:
+            cached = ok and sudo_credentials_cached(runner)
+        finally:
+            self._authenticating = False
+        self.ctx.set_sudo_cached(cached)
+        self._privileges_changed()
         if self.ctx.privileges.sudo_cached:
             self.notify("sudo credentials cached.", title="Authenticated")
         else:
             self.notify("sudo authentication failed.", title="Not authenticated", severity="error")
+
+    def _privileges_changed(self) -> None:
+        """The sudo state changed: update the header and every view that shows sudo-only data."""
+        self.refresh_banner()
+        self.query_one(DashboardView).refresh_now()
+        self.query_one(AccountsView).privileges_changed()
+        self.query_one(FirewallView).refresh_now()
+        self.query_one(SecurityView).invalidate()       # sshd -T and the live firewall state need sudo
+
+    class SudoExpired(Message):
+        """Posted (from any thread) when sudo refused a command because its credentials expired."""
+
+    def _sudo_lost(self) -> None:
+        """AppContext listener, called on whichever thread ran the command. post_message is thread-safe
+        and never blocks, so a worker is never left waiting for a UI that is shutting down."""
+        if self._authenticating:
+            return                                      # action_authenticate reports the result itself
+        self.post_message(self.SudoExpired())
+
+    def on_py_octopus_app_sudo_expired(self, message: SudoExpired) -> None:
+        self.sudo_expired()
+
+    def sudo_expired(self) -> None:
+        if self.ctx.sudo_available:
+            return                                      # authenticated again in the meantime
+        self._privileges_changed()
+        self.notify(SUDO_EXPIRED, title="sudo expired", severity="warning")

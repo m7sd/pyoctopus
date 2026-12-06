@@ -40,13 +40,13 @@ async def test_scan_results_are_listed_worst_first(app_context):
         table = rows(app)
         assert table[0][:3] == ["FAIL", "SSH", "PermitRootLogin"] and table[0][3] == "yes [sshd_config]"
         severities = [r[0] for r in table]
-        assert severities == sorted(severities, key=["FAIL", "WARN", "INFO", "PASS"].index) and len(table) == 22
+        assert severities == sorted(severities, key=["FAIL", "WARN", "INFO", "PASS"].index) and len(table) == 24
         text = "\n".join(screen_lines(app))
-        assert "13 passed · 5 warnings · 1 failed · 3 info · scanned 2026-11-18 12:00:00 (no sudo)" in text
+        assert "15 passed · 5 warnings · 1 failed · 3 info · scanned 2026-11-18 12:00:00 (no sudo)" in text
         assert "sudo is not authenticated" in text and HINT in text
         assert app.focused is app.query_one("#security-table")
         (entry,) = scans(app_context)
-        assert entry["outcome"] == "success" and entry["message"] == "13 passed · 5 warnings · 1 failed"
+        assert entry["outcome"] == "success" and entry["message"] == "15 passed · 5 warnings · 1 failed"
 
 
 async def test_filter_and_navigation(app_context):
@@ -496,3 +496,65 @@ async def test_an_ordinary_block_is_not_styled_as_dangerous(app_context, ufw_sim
         await pilot.press("b")
         dialog = await wait_for_screen(pilot, app, ConfirmDialog)
         assert dialog.query_one("#confirm").variant == "primary"
+
+
+# ---------------------------------------------------------------- local login failures: no address to block
+
+from pyoctopus.ui.screens.security import NOT_BLOCKABLE  # noqa: E402
+from tests.conftest import make_security_root  # noqa: E402
+from tests.unit.test_local_auth import failed_su, pam  # noqa: E402
+
+
+def local_guessing(security_root):
+    """test1 tries msd's password six times with su within six minutes."""
+    lines = [line for i in range(6) for line in (pam(8 - i), failed_su(8 - i - 0.03))]
+    make_security_root(security_root, **{"var/log/auth.log": "\n".join(lines) + "\n"})
+
+
+async def test_local_failures_are_listed_with_details(app_context, security_root):
+    local_guessing(security_root)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        await open_security(pilot, app)
+        local = {r[2]: r for r in rows(app) if r[1] == "Local"}
+        assert local["Repeated local failures (24 h)"][0] == "WARN"
+        assert local["Repeated local failures (24 h)"][3] == "test1 (6 in 10 min)"
+        assert local["Failed local logins (24 h)"][:1] + local["Failed local logins (24 h)"][3:] == [
+            "INFO", "6 by 1 user(s): test1 -> msd (6)"]
+        await pilot.press("slash", *"local", "enter")
+        assert {r[1] for r in rows(app)} == {"Local"} and len(rows(app)) == 2
+        await select_finding(pilot, app, "local.repeated_failures")
+        await pilot.press("enter")
+        await wait_for_screen(pilot, app, FindingDetailsScreen)
+        text = str(app.screen.query_one("#sec-details-text", Static).render())
+        assert "Check what test1 is doing" in text and "'b' (block IP) does not apply" in text
+        assert "Source addresses" not in text                    # no 'press b' hint for local findings
+
+
+@pytest.mark.parametrize("sudo", [False, True])
+async def test_b_on_a_local_finding_explains_and_does_nothing(app_context, ufw_sim, fake_runner, security_root,
+                                                              sudo):
+    local_guessing(security_root)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await (open_with_sudo(pilot, app, app_context) if sudo else open_security(pilot, app))
+        for finding_id in ("local.repeated_failures", "local.failed_logins"):
+            await select_finding(pilot, app, finding_id)
+            await pilot.press("b")
+            await wait_until(pilot, lambda: messages(app).count(NOT_BLOCKABLE) == (
+                1 if finding_id == "local.repeated_failures" else 2))
+            assert not isinstance(app.screen, (InputDialog, ConfirmDialog))
+        assert BLOCK_SUDO not in messages(app)                   # refused before the sudo check
+        assert ufw_sim["changes"] == [] and blocks(app_context) == []
+        assert not [c for c in fake_runner.calls if c[0][0] == "ufw" and c[0][1] != "status"]
+        await select_finding(pilot, app, "ssh.brute_force")      # other findings behave as before: with no
+        await pilot.press("b")                                   # offender here, 'b' asks for an address
+        if sudo:
+            await wait_for_screen(pilot, app, InputDialog)
+        else:
+            await wait_until(pilot, lambda: BLOCK_SUDO in messages(app))
+
+
+def test_help_explains_local_findings():
+    (entry,) = [text for key, text in dict(SHORTCUTS)["Security"] if key == "b"]
+    assert "Not for Local findings" in entry and "'l'" in entry

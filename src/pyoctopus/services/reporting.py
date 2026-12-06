@@ -217,6 +217,8 @@ def firewall_text(row: dict[str, Any]) -> str:
 
 
 def user_text(row: dict[str, Any]) -> str:
+    if not row.get("username"):                                # group_create / group_delete rows
+        return f"{row['operation']} {row.get('group_name') or ''}".strip()
     group = f" ({row['group_name']})" if row.get("group_name") else ""
     return f"{row['operation']} {row['username']}{group}"
 

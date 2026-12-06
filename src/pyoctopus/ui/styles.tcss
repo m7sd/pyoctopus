@@ -248,7 +248,7 @@ HelpScreen, UserDetailsScreen, FindingDetailsScreen, AuditDetailsScreen, ExportD
     margin-left: 1;
 }
 
-#fw-actions, #svc-actions, #user-actions, #sec-actions, #audit-actions {
+#fw-actions, #svc-actions, #user-actions, #group-actions, #sec-actions, #audit-actions {
     height: 1;
     color: $text-muted;
 }
@@ -276,7 +276,7 @@ HelpScreen, UserDetailsScreen, FindingDetailsScreen, AuditDetailsScreen, ExportD
     height: 1fr;
 }
 
-ServiceDetailsScreen, LifecycleDialog {
+ServiceDetailsScreen, LifecycleDialog, DeleteGroupDialog {
     align: center middle;
 }
 

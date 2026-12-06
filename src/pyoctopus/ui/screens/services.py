@@ -3,7 +3,8 @@
 The table merges loaded units (``list-units --all``) with unit files (``list-unit-files``), so a
 disabled service that is not loaded still appears. Reading needs no sudo. Keys on the table:
 
-* '/' filter by name, state or description;
+* '/' filter: plain words match any column (name, states, description); the tokens active:, sub:,
+  load: and boot: match that column exactly (e.g. active:failed, boot:enabled active:inactive);
 * Enter: details (``systemctl show`` properties and ``systemctl status``), scrollable;
 * 's' start / stop / restart: a chooser that disables the actions the policy refuses, with the reason;
 * 'e' enable / disable at boot (whichever applies), confirmed.
@@ -46,12 +47,42 @@ LABELS = {"start": "Start", "stop": "Stop", "restart": "Restart", "enable": "Ena
           "disable": "Disable at boot"}
 
 
+FILTER_HELP = "/ Filter: words · active:failed sub:running load:loaded boot:enabled"
+STATE_TOKENS = ("active", "sub", "load", "boot")          # ServiceRow fields a token can match exactly
+
+
+def parse_service_query(query: str) -> tuple[dict[str, str], tuple[str, ...]]:
+    """'snap active:active Boot:Enabled' -> ({"active": "active", "boot": "enabled"}, ("snap",)).
+
+    Tokens are case-insensitive. Any other key:value (or a token with no value, e.g. 'active:') is a
+    plain word, so names and descriptions containing ':' are still found. A repeated token: the last wins.
+    A leading '/' is ignored: pressing '/' again inside the filter types it, and unit names never start
+    with one.
+    """
+    tokens: dict[str, str] = {}
+    words: list[str] = []
+    for part in query.strip().lstrip("/").lower().split():
+        key, sep, value = part.partition(":")
+        if sep and key in STATE_TOKENS and value:
+            tokens[key] = value
+        else:
+            words.append(part)
+    return tokens, tuple(words)
+
+
 def filter_services(services: tuple[ServiceRow, ...], query: str) -> list[ServiceRow]:
-    query = query.strip().lower()
-    if not query:
+    """Every token must equal its column, and every plain word must appear in some column (AND)."""
+    tokens, words = parse_service_query(query)
+    if not tokens and not words:
         return list(services)
-    return [s for s in services if any(query in field.lower() for field in
-                                       (s.unit, s.load, s.active, s.sub, s.boot, s.description))]
+    matches = []
+    for s in services:
+        if any(getattr(s, key).lower() != value for key, value in tokens.items()):
+            continue
+        fields = [f.lower() for f in (s.unit, s.load, s.active, s.sub, s.boot, s.description)]
+        if all(any(word in f for f in fields) for word in words):
+            matches.append(s)
+    return matches
 
 
 class ServiceTable(LiveTable):
@@ -82,7 +113,7 @@ class ServicesView(LiveRefresh, Vertical):
         yield Static("Service Management", classes="module-title")
         yield Static("", id="svc-status")
         yield Static(HINT, id="svc-actions", markup=False)
-        yield Input(placeholder="/ Filter by name, state or description", id="svc-filter", compact=True)
+        yield Input(placeholder=FILTER_HELP, id="svc-filter", compact=True)
         yield ServiceTable(id="services-table", cursor_type="row", zebra_stripes=True)
 
     def on_mount(self) -> None:

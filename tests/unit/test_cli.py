@@ -14,7 +14,7 @@ def test_build_context_migrates_and_audits_sudo_check(settings, fake_runner):
                        outcome=Outcome.DENIED)
     ctx = build_context(settings, runner=fake_runner, which=which_all)
     try:
-        assert current_version(ctx.db) == len(discover_migrations()) == 2
+        assert current_version(ctx.db) == len(discover_migrations()) == 3
         assert ctx.privileges.sudo_cached is False
         [entry] = ctx.audit.recent()
         assert entry["action"] == "session.sudo_check"

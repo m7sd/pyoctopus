@@ -20,10 +20,12 @@ Malformed lines are skipped and counted; unreadable files are reported, never tr
 from __future__ import annotations
 
 import datetime as dt
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pyoctopus.core.errors import CommandNotAllowed
 from pyoctopus.core.results import Outcome
 from pyoctopus.core.runner import Runner
 
@@ -72,6 +74,11 @@ class AccountSnapshot:
     home_base: str = DEFAULT_HOME_BASE    # useradd's HOME
     errors: tuple[str, ...] = ()      # a source could not be read: data is incomplete
     notes: tuple[str, ...] = ()       # skipped malformed lines, defaults used, …
+    gid_range: UidRange = UidRange()  # GID_MIN..GID_MAX: groups outside it are system groups (Stage 8.2)
+
+    def is_user_group(self, group: LocalGroup) -> bool:
+        """A regular group by Debian/Ubuntu convention: GID_MIN <= gid <= GID_MAX (not nogroup)."""
+        return self.gid_range.minimum <= group.gid <= self.gid_range.maximum
 
     @property
     def complete(self) -> bool:
@@ -185,6 +192,17 @@ def parse_login_defs(text: str) -> tuple[UidRange, list[str]]:
     return uid_range, notes
 
 
+def parse_gid_range(text: str) -> UidRange:
+    """GID_MIN / GID_MAX from login.defs; the Debian defaults when missing, invalid or inconsistent."""
+    values: dict[str, int] = {}
+    for _, line in _lines(text):
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in ("GID_MIN", "GID_MAX") and parts[1].isascii() and parts[1].isdigit():
+            values[parts[0]] = int(parts[1])
+    gid_range = UidRange(values.get("GID_MIN", DEFAULT_UID_MIN), values.get("GID_MAX", DEFAULT_UID_MAX))
+    return gid_range if 1 <= gid_range.minimum <= gid_range.maximum else UidRange()
+
+
 def parse_shells(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(line.strip() for _, line in _lines(text) if line.strip().startswith("/")))
 
@@ -229,6 +247,43 @@ def parse_chage_expiry(text: str) -> dt.date | None | str:
 
 # --------------------------------------------------------------------------- reader
 
+@dataclass(frozen=True)
+class SudoRules:
+    """A user's effective sudo rules as sudo itself reports them ('sudo -l -U USER')."""
+
+    allowed: bool                    # False: "User X is not allowed to run sudo on HOST"
+    rules: tuple[str, ...] = ()      # e.g. "(ALL : ALL) ALL", "(root) NOPASSWD: /usr/bin/systemctl"
+
+
+_SUDO_MAY_RUN = re.compile(r"^User (\S+) may run the following commands on ")
+_SUDO_NOT_ALLOWED = re.compile(r"^User (\S+) is not allowed to run sudo on ")
+
+
+def parse_sudo_list(text: str, user: str) -> SudoRules | None:
+    """The rules in the output of 'sudo -l -U USER' (classic sudo and sudo-rs word it the same way).
+    Defaults sections are left out; None if the output does not have the expected shape."""
+    rules: list[str] = []
+    in_rules = False
+    found = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if match := _SUDO_NOT_ALLOWED.match(stripped.removeprefix("sudo: ")):
+            return SudoRules(False) if match.group(1) == user else None
+        if match := _SUDO_MAY_RUN.match(stripped):
+            if match.group(1) != user:
+                return None
+            in_rules = found = True
+            continue
+        if in_rules:
+            if line[:1] in (" ", "\t") and stripped:
+                rules.append(stripped)
+            elif stripped:
+                in_rules = False            # the next section (sudo prints none today, but be strict)
+    if not found:
+        return None
+    return SudoRules(True, tuple(rules))
+
+
 class AccountReader:
     def __init__(self, runner: Runner, *, passwd_path: Path = PASSWD, group_path: Path = GROUP,
                  login_defs_path: Path = LOGIN_DEFS, shells_path: Path = SHELLS,
@@ -254,7 +309,7 @@ class AccountReader:
                 return None
 
         users, groups, shells = [], [], ()
-        uid_range = UidRange()
+        uid_range = gid_range = UidRange()
         if (text := read(self.passwd_path, True)) is not None:
             users, skipped = parse_passwd(text)
             if skipped:
@@ -265,6 +320,7 @@ class AccountReader:
                 notes.append(f"Skipped {skipped} malformed or duplicate line(s) in {self.group_path}.")
         if (text := read(self.login_defs_path, False)) is not None:
             uid_range, defs_notes = parse_login_defs(text)
+            gid_range = parse_gid_range(text)
             notes += defs_notes
         else:
             notes.append(f"Using the default human UID range {DEFAULT_UID_MIN}-{DEFAULT_UID_MAX}.")
@@ -274,7 +330,7 @@ class AccountReader:
         if self.useradd_defaults_path.exists() and (text := read(self.useradd_defaults_path, False)) is not None:
             home_base = parse_useradd_home(text)
         return AccountSnapshot(tuple(users), tuple(groups), uid_range, shells, home_base, tuple(errors),
-                               tuple(notes))
+                               tuple(notes), gid_range)
 
     # ---- sudo-only reads (never prompt; unavailable without cached credentials)
 
@@ -288,6 +344,26 @@ class AccountReader:
         if not states:
             return PrivilegedRead(error="Unexpected output from 'passwd --status --all'.")
         return PrivilegedRead(states)
+
+    def sudo_rules(self, name: str, sudo_available: bool) -> PrivilegedRead:
+        """values = {"rules": SudoRules}: what sudo itself says NAME may run ('sudo -n -l -U NAME').
+        Read-only; needs cached sudo credentials (it is never prompted for)."""
+        if not sudo_available:
+            return PrivilegedRead(error="needs sudo (press 'a')")
+        command = f"sudo -l -U {name}"
+        try:
+            result = self.runner.list_sudo_rules(name)
+        except CommandNotAllowed as exc:
+            return PrivilegedRead(error=f"'{command}' is not allowed: {exc}")
+        output = f"{result.stdout}\n{result.stderr}"
+        rules = parse_sudo_list(output, name)
+        if rules is not None and (result.ok or not rules.allowed):
+            return PrivilegedRead({"rules": rules})
+        if not result.ok:
+            if result.outcome is Outcome.DENIED:
+                return PrivilegedRead(error="sudo credentials expired: press 'a', then open the details again.")
+            return PrivilegedRead(error=_failure(command, result))
+        return PrivilegedRead(error=f"Unexpected output from '{command}'.")
 
     def expiry(self, name: str, sudo_available: bool) -> PrivilegedRead:
         """values = {"expires": date | None, "expired": bool}"""

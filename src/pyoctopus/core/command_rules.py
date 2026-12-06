@@ -159,9 +159,47 @@ def gpasswd(args: Sequence[str]) -> None:
 
 
 def passwd(args: Sequence[str]) -> None:
-    """passwd --status --all  (read-only: lock state without password hashes)"""
+    """passwd --status --all  (read-only: lock state without password hashes). Setting a password is
+    only possible through INTERACTIVE_RULES, never through a normal (captured, non-interactive) run."""
     if list(args) != ["--status", "--all"]:
         raise _refuse("passwd", args)
+
+
+def passwd_interactive(args: Sequence[str]) -> None:
+    """passwd -- USER, run attached to the real terminal behind 'sudo -k' (Stage 8.2): sudo asks for
+    the administrator's own password first, then passwd asks for the new one. PyOctopus never sees either."""
+    _ends_with_user("passwd", args, 0)
+
+
+# Group names PyOctopus never creates or deletes, whatever the GID: the administrative and
+# root-equivalent groups and the usual system groups (the service also refuses system GIDs).
+PROTECTED_GROUP_NAMES = BLOCKED_GROUPS | frozenset({
+    "sudo", "admin", "wheel", "adm", "users", "nogroup", "staff", "systemd-journal", "ssh", "_ssh", "lxd",
+    "incus-admin", "docker", "libvirt", "sys", "tty", "utmp", "plugdev", "netdev", "dialout", "video", "audio",
+    "crontab", "mail", "operator", "bin", "daemon", "sambashare", "lpadmin",
+})
+
+
+def _group_target(command: str, args: Sequence[str]) -> None:
+    if len(args) != 2 or args[0] != "--":
+        raise _refuse(command, args)
+    try:
+        name = validate_group_name(args[1])
+    except ValidationError as exc:
+        raise CommandNotAllowed(str(exc)) from None
+    if name != args[1] or name in PROTECTED_GROUP_NAMES:
+        raise CommandNotAllowed(f"Group '{args[1]}' cannot be {'created' if command == 'groupadd' else 'deleted'} "
+                                "by PyOctopus.")
+
+
+def groupadd(args: Sequence[str]) -> None:
+    """groupadd -- GROUP  (no -g/-o/-r/-p/-f: groupadd picks the next GID from GID_MIN..GID_MAX)"""
+    _group_target("groupadd", args)
+
+
+def groupdel(args: Sequence[str]) -> None:
+    """groupdel -- GROUP  (never -f / --force)"""
+    _group_target("groupdel", args)
 
 
 def chage(args: Sequence[str]) -> None:
@@ -294,21 +332,40 @@ def ufw(args: Sequence[str]) -> None:
     raise _refuse("ufw", args)
 
 
-# ---- journalctl (Security, Stage 7.1): SSH log lines of the last 24 hours, read-only
+# ---- journalctl (Security, Stage 7.1): log lines of the last 24 hours, read-only
 
 JOURNALCTL_SSH = ("--unit=ssh.service", "--unit=sshd.service", "--since=-24h", "--output=short-iso",
                   "--no-pager", "--quiet")
+# The auth and authpriv syslog facilities (4, 10): su, sudo, login and PAM messages, for local
+# authentication failures when /var/log/auth.log cannot be read.
+JOURNALCTL_AUTH = ("SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10", "--since=-24h", "--output=short-iso",
+                   "--no-pager", "--quiet")
 
 
 def journalctl(args: Sequence[str]) -> None:
-    """Exactly one shape: the SSH units' journal for the last 24 hours. Never --vacuum, --rotate,
-    --flush, --merge of other units or any other option."""
-    if tuple(args) != JOURNALCTL_SSH:
+    """Exactly two shapes: the SSH units' journal and the auth/authpriv facilities' journal, each for
+    the last 24 hours. Never --vacuum, --rotate, --flush, other units or matches, or any other option."""
+    if tuple(args) not in (JOURNALCTL_SSH, JOURNALCTL_AUTH):
         raise _refuse("journalctl", args)
 
 
 # Commands that may run only as a (non-root) target user, never as root; see CommandRunner.build_argv.
 AS_USER_ONLY = frozenset({"python3"})
+
+# ---- sudo's list mode (User & Access details): one account's effective sudo rules, read-only.
+# sudo is not an allowlisted command of CommandRunner.run(): only CommandRunner.list_sudo_rules()
+# runs it, as 'sudo -n -l -U USER', after this rule.
+
+SUDO_LIST = ("-l", "-U")
+
+
+def sudo_list(args: Sequence[str]) -> None:
+    """Exactly ``-l -U USER``: list mode only, never a command (to check or to run), -u, -g, -ll,
+    -e, -v, -k or any other option."""
+    if len(args) != 3 or tuple(args[:2]) != SUDO_LIST:
+        raise _refuse("sudo", args)
+    _exact(args[2], validate_username)
+
 
 ARGUMENT_RULES: dict[str, Rule] = {
     "useradd": useradd,
@@ -322,4 +379,8 @@ ARGUMENT_RULES: dict[str, Rule] = {
     "systemctl": systemctl,
     "ufw": ufw,
     "journalctl": journalctl,
+    "groupadd": groupadd,
+    "groupdel": groupdel,
 }
+# Shapes that may only run attached to the terminal, behind 'sudo -k' (CommandRunner.run_reauthenticated).
+INTERACTIVE_RULES: dict[str, Rule] = {"passwd": passwd_interactive}

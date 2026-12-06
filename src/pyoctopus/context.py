@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from pyoctopus.config import Settings
@@ -16,11 +19,14 @@ from pyoctopus.services.audit import AuditService
 from pyoctopus.services.firewall_status import UfwStatusReader
 from pyoctopus.services.monitoring import ProcessTerminator, SystemMonitor
 from pyoctopus.services.firewall_admin import FirewallAdmin
+from pyoctopus.services.group_admin import GroupAdmin
 from pyoctopus.services.reporting import AuditReporter
 from pyoctopus.services.security_audit import SecurityScanner
 from pyoctopus.services.service_admin import ServiceAdmin
 from pyoctopus.services.service_status import ServiceStatusReader
 from pyoctopus.services.user_admin import AccountAdmin
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -48,10 +54,32 @@ class AppContext:
     security_scanner: SecurityScanner | None = field(default=None)
     # Set by attach_reporting() (Audit & Reporting, Stage 8.1).
     reporting: AuditReporter | None = field(default=None)
+    # Set by attach_account_admin() too (groups, Stage 8.2).
+    group_admin: GroupAdmin | None = field(default=None)
+
+    def __post_init__(self) -> None:
+        self._sudo_lock = threading.RLock()
+        # Called once each time sudo goes from authenticated to not authenticated because sudo itself
+        # refused a command (any thread). The app refreshes its header and views from here.
+        self.sudo_lost_listeners: list[Callable[[], None]] = []
+        self.runner.on_sudo_refused = self.sudo_refused
 
     @property
     def sudo_available(self) -> bool:
         return self.privileges.is_root or self.privileges.sudo_cached
+
+    def sudo_refused(self) -> None:
+        """sudo refused a privileged command for want of credentials: the cached credentials expired
+        (sudo's timestamp timeout) or were revoked ('sudo -k' elsewhere). From now on PyOctopus treats
+        sudo as not authenticated, so plans say "press 'a'" instead of failing, and the listeners are
+        told once. No extra sudo call is made to find out: the refusal itself is the evidence."""
+        with self._sudo_lock:
+            if self.privileges.is_root or not self.privileges.sudo_cached:
+                return
+            self.set_sudo_cached(False)
+        log.info("sudo refused a privileged command: the cached credentials expired or were revoked")
+        for listener in list(self.sudo_lost_listeners):
+            listener()
 
     def attach_account_admin(self, session_users: frozenset[str], **overrides) -> AccountAdmin:
         from pyoctopus.db.repositories import UserActivityRepository
@@ -61,6 +89,9 @@ class AppContext:
             self.runner, self.audit, UserActivityRepository(self.db), self.accounts,
             ProtectionPolicy(session_users), sudo_available=lambda: self.sudo_available,
             logged_in=lambda: logged_in_users(self.monitor), **overrides)
+        group_overrides = {"nss_exists": overrides["nss_exists"]} if "nss_exists" in overrides else {}
+        self.group_admin = GroupAdmin(self.runner, self.audit, UserActivityRepository(self.db), self.accounts,
+                                      sudo_available=lambda: self.sudo_available, **group_overrides)
         return self.account_admin
 
     def attach_service_admin(self) -> ServiceAdmin:
@@ -91,5 +122,6 @@ class AppContext:
         return self.reporting
 
     def set_sudo_cached(self, cached: bool) -> None:
-        self.privileges = replace(self.privileges, sudo_cached=cached)
+        with self._sudo_lock:
+            self.privileges = replace(self.privileges, sudo_cached=cached)
         self.firewall.invalidate()

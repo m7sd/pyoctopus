@@ -217,3 +217,28 @@ def test_snapshot_reads_the_home_base(files, fake_runner, tmp_path):
     defaults.write_text("HOME=/srv/users\n")
     assert reader(files, fake_runner, useradd_defaults_path=defaults).snapshot().home_base == "/srv/users"
     assert reader(files, fake_runner, useradd_defaults_path=tmp_path / "missing").snapshot().home_base == "/home"
+
+
+# ---- Stage 8.2: the GID range for groups
+
+from pyoctopus.services.accounts import LocalGroup, UidRange, parse_gid_range  # noqa: E402
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("GID_MIN 2000\nGID_MAX 50000\n", (2000, 50000)),
+    ("UID_MIN 1000\n", (1000, 60000)),
+    ("GID_MIN x\nGID_MAX 40000\n", (1000, 40000)),
+    ("GID_MIN 5000\nGID_MAX 100\n", (1000, 60000)),                    # inconsistent: the defaults
+    ("GID_MIN 0\n", (1000, 60000)),
+])
+def test_parse_gid_range(text, expected):
+    gid_range = parse_gid_range(text)
+    assert (gid_range.minimum, gid_range.maximum) == expected
+
+
+def test_snapshot_reads_the_gid_range(account_reader, account_files):
+    account_files["login.defs"].write_text("UID_MIN 1000\nUID_MAX 60000\nGID_MIN 1005\nGID_MAX 59000\n")
+    snap = account_reader.snapshot()
+    assert snap.gid_range == UidRange(1005, 59000)
+    assert snap.is_user_group(LocalGroup("x", 1005, ())) and not snap.is_user_group(LocalGroup("y", 1004, ()))
+    assert not snap.is_user_group(LocalGroup("nogroup", 65534, ()))

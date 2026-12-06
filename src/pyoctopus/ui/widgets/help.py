@@ -45,17 +45,21 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("User & Access", (
         ("[ ]", "Users / Groups tab"),
         ("/", "Filter the current tab"),
-        ("Enter", "Users: details of the selected account"),
+        ("Enter", "Users: details of the selected account, with its effective permissions (sudo rules "
+                  "verified with 'sudo -l' once sudo is authenticated)"),
         ("c", "Users: create a local user (needs sudo; shows the exact command and asks first)"),
         ("l", "Users: lock / unlock the password, or disable / enable the account"),
         ("d / Delete", "Users: delete the account (type its name; the home is kept unless you opt in)"),
         ("g", "Users: add to / remove from a supplementary group"),
         ("s", "Users: grant / revoke membership of the sudo group"),
         ("k", "Users: SSH public keys (in the list: a add, d remove the highlighted key)"),
+        ("p", "Users: set a password (sudo asks for YOUR password first; then passwd asks for the new one)"),
+        ("c / d", "Groups: create a group / delete the selected group (type its name; system groups protected)"),
         ("r", "Refresh, including password and expiry state (when sudo is authenticated)"),
     )),
     ("Service Management", (
-        ("/", "Filter services by name, state or description"),
+        ("/", "Filter: words match any column; active:failed sub:running load:loaded boot:enabled match "
+              "that column exactly (combine them, e.g. boot:enabled active:inactive)"),
         ("Enter", "Details of the selected service (systemctl show and status)"),
         ("s", "Start / stop / restart (needs sudo; refused actions are shown with the reason)"),
         ("e", "Enable / disable at boot (needs sudo; asks first)"),
@@ -71,7 +75,9 @@ SHORTCUTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Security", (
         ("/", "Filter findings by severity, category, check or value"),
         ("Enter", "Details: why it matters, current vs recommended value, remediation"),
-        ("b", "Block an IP address (the selected finding's offender; needs sudo; shows the ufw command, asks first)"),
+        ("b", "Block an IP address (the selected finding's offender; needs sudo; shows the ufw command, asks first). "
+              "Not for Local findings (su, sudo, console): they have no address; lock the account with 'l' in "
+              "User & Access"),
         ("r", "Re-scan (read-only; after 'a', SSH and firewall checks use the live values)"),
     )),
     ("Audit & Reporting", (

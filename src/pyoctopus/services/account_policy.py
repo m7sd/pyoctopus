@@ -43,7 +43,8 @@ PRIVILEGED_GROUPS = {
 }
 
 ACTIONS = ("create", "modify", "delete", "lock", "unlock", "disable", "enable",
-           "group_add", "group_remove", "sudo_grant", "sudo_revoke", "ssh_key_add", "ssh_key_remove")
+           "group_add", "group_remove", "sudo_grant", "sudo_revoke", "ssh_key_add", "ssh_key_remove",
+           "password_set")
 # Actions after which the target can no longer act as an administrator.
 REMOVES_ADMIN = frozenset({"delete", "lock", "disable", "sudo_revoke"})
 # Actions refused for the current session's own account. Removing one of its SSH keys could cut off
@@ -144,6 +145,12 @@ class ProtectionPolicy:
         elif action == "disable":
             warnings.append("Disabling expires the account, blocking all logins including SSH keys. The password "
                             "lock is not changed, and existing sessions are not ended.")
+        elif action == "password_set":
+            if name in self.session_users:
+                warnings.append(f"'{name}' is your own account: the new password replaces yours, for sudo too.")
+            if name in admin_candidates(snapshot):
+                warnings.append(f"'{name}' is an administrator (sudo/admin group): the new password also "
+                                "authorises sudo for them.")
 
         if action in REMOVES_ADMIN and name in admin_candidates(snapshot):
             if refusal := self._last_admin(name, snapshot, admin_state):

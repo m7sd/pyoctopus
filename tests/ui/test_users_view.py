@@ -128,13 +128,28 @@ async def test_with_sudo_password_and_expiry_are_shown(app_context, fake_runner)
 
 
 async def test_refused_privileged_read_is_unavailable_not_unlocked(app_context, fake_runner):
-    fake_runner.script(PW_STATUS, returncode=1, outcome=Outcome.DENIED, stderr="sudo: a password is required")
+    fake_runner.script(PW_STATUS, returncode=1, outcome=Outcome.FAILURE, stderr="passwd: cannot open /etc/shadow")
     app_context.set_sudo_cached(True)
     app = PyOctopusApp(app_context)
     async with app.run_test(size=SIZE) as pilot:
         await open_accounts(pilot, app)
         assert by_user(app)["alice"][3:5] == ["unavailable", "unavailable"]
-        assert "sudo refused" in "\n".join(screen_lines(app))
+        assert "cannot open /etc/shadow" in "\n".join(screen_lines(app))
+
+
+async def test_expired_sudo_during_the_read_shows_needs_sudo_not_unlocked(app_context, fake_runner):
+    # sudo's own refusal means the cached credentials expired: PyOctopus is no longer authenticated.
+    fake_runner.script(PW_STATUS, returncode=1, outcome=Outcome.DENIED, stderr="sudo: a password is required")
+    app_context.set_sudo_cached(True)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        view = await open_accounts(pilot, app)
+        for _ in range(40):
+            await pilot.pause(0.05)
+            if not app_context.sudo_available and not view._refresh_busy:
+                break
+        assert by_user(app)["alice"][3:5] == ["needs sudo", "needs sudo"]
+        assert "sudo not authenticated" in "\n".join(screen_lines(app))
 
 
 async def test_one_unreadable_expiry_is_marked_unavailable(app_context, fake_runner):
@@ -193,7 +208,7 @@ async def test_details_show_full_information_and_state(app_context, fake_runner)
         assert isinstance(app.screen, UserDetailsScreen)
         text = str(app.screen.query_one("#details-text").render())
         assert "Supplementary groups: sudo, developers" in text
-        assert "not proof of effective sudo privileges" in text
+        assert "Effective permissions" in text and "not proof of effective sudo privileges" not in text
         assert "disabled: password locked and account expired" in text
         await pilot.press("escape")
         assert not isinstance(app.screen, UserDetailsScreen)
@@ -357,7 +372,8 @@ async def test_only_the_approved_account_actions_exist(app_context, fake_runner)
         app.query_one("#users-table", DataTable).focus()
         view_actions = {b.action for b in AccountsView.BINDINGS}
         assert view_actions == {"next_tab", "previous_tab", "filter", "reload", "create_user", "account_state",
-                                "delete_user", "group_membership", "sudo_access", "ssh_keys", "leave_filter"}
+                                "delete_user", "group_membership", "sudo_access", "ssh_keys", "leave_filter",
+                                "set_password"}
         await pilot.press("x", "n", "e", "m", "z")                  # unused keys do nothing
         from tests.conftest import ACCOUNT_COMMANDS
         account_calls = [argv for argv, _ in fake_runner.calls if argv[0] in ACCOUNT_COMMANDS]
@@ -384,7 +400,7 @@ async def test_help_documents_the_keys_this_screen_shows(app_context):
         # The per-account keys are in the Users tab's hint line; each must be documented in help.
         from pyoctopus.ui.screens.users import ACTION_HINT
         hint_keys = ACTION_HINT.split()[::2]
-        assert hint_keys == ["c", "l", "d", "g", "s", "k", "⏎"]
+        assert hint_keys == ["c", "p", "l", "d", "g", "s", "k", "⏎"]
         assert [k for k in hint_keys if normalise(k) not in documented] == []
 
 
@@ -432,15 +448,16 @@ async def test_create_needs_sudo_and_says_how(app_context):
         assert app_context.audit.recent() == []
 
 
-async def test_create_is_only_offered_on_the_users_tab(app_context):
+async def test_c_creates_a_user_or_a_group_depending_on_the_tab(app_context):
+    from pyoctopus.ui.widgets.dialogs import InputDialog
     app_context.set_sudo_cached(True)
     app = PyOctopusApp(app_context)
     async with app.run_test(size=SIZE) as pilot:
         await open_accounts(pilot, app)
-        assert "c new" in "\n".join(screen_lines(app))             # the Users tab's hint line
+        assert "c new p passwd" in "\n".join(screen_lines(app))    # the Users tab's hint line
         await pilot.press("right_square_bracket", "c")
-        await pilot.pause()
-        assert "c new" not in "\n".join(screen_lines(app)) and len(app.screen_stack) == 1
+        dialog = await wait_for_screen(pilot, app, InputDialog)       # the Groups tab: a new group
+        assert dialog._title == "New group" and "c new p passwd" not in "\n".join(screen_lines(app))
 
 
 async def test_keyboard_only_creation(app_context, useradd_sim, fake_runner):
@@ -739,7 +756,7 @@ async def test_state_and_delete_need_sudo(app_context, account_sim):
 
 
 async def test_unreadable_state_is_reported(app_context, fake_runner):
-    fake_runner.script(PW_STATUS, returncode=1, outcome=Outcome.DENIED, stderr="sudo: a password is required")
+    fake_runner.script(PW_STATUS, returncode=1, outcome=Outcome.FAILURE, stderr="passwd: cannot open /etc/shadow")
     app = PyOctopusApp(app_context)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
         await select_user(pilot, app, app_context, "bob")
@@ -1018,7 +1035,7 @@ async def test_group_and_sudo_dialogs_fit_the_terminal(app_context, account_sim,
     app = PyOctopusApp(app_context)
     async with app.run_test(size=size) as pilot:
         await select_user(pilot, app, app_context, "bob")
-        assert "k keys ⏎ details" in "\n".join(screen_lines(app))   # the whole hint line is visible
+        assert "c new p passwd l lock d del g grp s sudo k keys ⏎ info" in "\n".join(screen_lines(app))   # the whole hint line is visible
         await pilot.press("g")
         await wait_for_screen(pilot, app, GroupMembershipDialog)
         await pilot.pause(0.1)

@@ -245,3 +245,46 @@ def test_runner_refuses_a_bad_block_before_starting_anything():
         with pytest.raises(CommandNotAllowed):
             runner.run(["ufw", "prepend", "deny", "from", address], privileged=True)
     assert calls == []
+
+
+# ---- Stage 8.2: groupadd / groupdel, and the interactive-only passwd shape
+
+from pyoctopus.core.command_rules import (  # noqa: E402
+    INTERACTIVE_RULES,
+    PROTECTED_GROUP_NAMES,
+    groupadd,
+    groupdel,
+)
+
+
+@pytest.mark.parametrize("rule", [groupadd, groupdel])
+def test_group_commands_accept_one_plain_group(rule):
+    rule(["--", "developers"])
+    rule(["--", "web_team-2"])
+
+
+@pytest.mark.parametrize("args", [
+    [], ["developers"], ["--", "Developers"], ["--", "-f"], ["--", "dev elopers"], ["--", "../etc"],
+    ["--", "developers", "extra"], ["-g", "1500", "--", "developers"], ["-r", "--", "developers"],
+    ["-f", "--", "developers"], ["--force", "--", "developers"], ["-o", "--", "developers"],
+    ["--", "sudo"], ["--", "root"], ["--", "adm"], ["--", "docker"], ["--", "shadow"], ["--", "users"],
+    ["--", "x" * 33], ["--", ""],
+])
+@pytest.mark.parametrize("rule", [groupadd, groupdel])
+def test_group_commands_refuse_everything_else(rule, args):
+    with pytest.raises(CommandNotAllowed):
+        rule(args)
+
+
+def test_protected_group_names_include_the_root_equivalent_ones():
+    assert {"root", "shadow", "disk", "kmem", "sudo", "admin", "adm"} <= PROTECTED_GROUP_NAMES
+
+
+def test_password_setting_is_interactive_only():
+    INTERACTIVE_RULES["passwd"](["--", "alice"])
+    for args in (["--", "root"], ["alice"], ["--stdin", "alice"], ["-d", "--", "alice"], ["--", "alice", "x"]):
+        with pytest.raises(CommandNotAllowed):
+            INTERACTIVE_RULES["passwd"](args)
+    with pytest.raises(CommandNotAllowed):
+        ARGUMENT_RULES["passwd"](["--", "alice"])                    # not through a normal, captured run
+    assert set(INTERACTIVE_RULES) == {"passwd"}

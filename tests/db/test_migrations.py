@@ -106,7 +106,7 @@ def user_activity_rows(db):
 def test_0002_preserves_existing_rows_and_adds_the_stage_4_operations(tmp_path):
     db = v1_database_with_rows(tmp_path)
     before = user_activity_rows(db)
-    assert migrate(db) == 2
+    assert migrate(db) == len(discover_migrations())
     assert user_activity_rows(db) == before
     for op in ("modify", "disable", "enable", "ssh_key_add", "ssh_key_remove"):
         db.connection.execute("INSERT INTO user_activity (audit_id, username, operation) VALUES (7, 'carol', ?)", (op,))
@@ -149,7 +149,7 @@ def test_0002_failure_rolls_back_to_the_intact_v1_table(tmp_path):
     db.close()
     # A later, working run upgrades the same file.
     db = Database(tmp_path / "v1.db")
-    assert migrate(db) == 2 and user_activity_rows(db) == before
+    assert migrate(db) == len(discover_migrations()) and user_activity_rows(db) == before
     db.close()
 
 
@@ -159,4 +159,25 @@ def test_stage_3_code_refuses_a_migrated_database(tmp_path):
     migrate(db)
     with pytest.raises(DatabaseError, match="newer"):
         migrate(db, discover_migrations()[:1])
+    db.close()
+
+
+# ---- 0003 (Stage 8.2): password_set, and group rows without a username
+
+def test_0003_adds_password_set_and_group_rows_and_keeps_rows(tmp_path):
+    db = v1_database_with_rows(tmp_path)
+    before = user_activity_rows(db)
+    assert migrate(db) == 3 and user_activity_rows(db) == before
+    conn = db.connection
+    conn.execute("INSERT INTO user_activity (audit_id, username, operation) VALUES (7, 'alice', 'password_set')")
+    conn.execute("INSERT INTO user_activity (audit_id, username, operation, group_name) "
+                 "VALUES (7, NULL, 'group_create', 'developers')")
+    conn.execute("INSERT INTO user_activity (audit_id, username, operation, group_name) "
+                 "VALUES (7, NULL, 'group_delete', 'developers')")
+    for sql in ("INSERT INTO user_activity (audit_id, username, operation) VALUES (7, NULL, 'lock')",
+                "INSERT INTO user_activity (audit_id, username, operation) VALUES (7, 'a', 'password_reveal')"):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(sql)
+    names = {row["name"] for row in db.query("SELECT name FROM sqlite_master WHERE tbl_name = 'user_activity'")}
+    assert {"idx_ua_audit", "idx_ua_username"} <= names
     db.close()

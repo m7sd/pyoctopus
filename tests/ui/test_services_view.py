@@ -70,6 +70,31 @@ async def test_filter_and_keyboard_navigation(app_context, systemd_sim):
         assert app.current_module == "users"
 
 
+async def test_state_tokens_in_the_filter(app_context, systemd_sim):
+    from pyoctopus.ui.screens.services import FILTER_HELP
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=SIZE) as pilot:
+        await open_services(pilot, app, app_context)
+        filter_input = app.query_one("#svc-filter", Input)
+        assert filter_input.placeholder == FILTER_HELP
+        await pilot.press("slash", *"active:failed")
+        assert list(rows(app)) == ["apache2.service"]
+        for query, expected in (
+            ("boot:disabled active:inactive", ["backup.service", "locked.service", "nginx.service"]),
+            ("web active:inactive", ["nginx.service"]),
+            ("web active:active", []),
+            ("load:masked", ["masked.service"]),
+            ("sub:running getty", ["getty@tty1.service"]),
+            ("unit:nginx", []),                                              # unknown prefix: a plain word
+        ):
+            filter_input.value = query
+            await pilot.pause()
+            assert sorted(rows(app)) == sorted(expected), query
+        filter_input.value = ""
+        await pilot.pause()
+        assert len(rows(app)) == 11
+
+
 async def test_start_flow_with_the_keyboard(app_context, systemd_sim):
     app = PyOctopusApp(app_context)
     async with app.run_test(size=SIZE, notifications=True) as pilot:

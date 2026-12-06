@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from pyoctopus.core.errors import CommandNotAllowed
+
 from pyoctopus.core.command_rules import ARGUMENT_RULES
 from pyoctopus.core.results import CommandResult, Outcome
 from pyoctopus.db.repositories import UserActivityRepository
@@ -79,7 +81,17 @@ EXPECTED = {
 
 
 def test_every_policy_action_has_an_audit_action_and_a_command():
-    assert set(AUDIT_ACTIONS) == set(ACTIONS) == {plan.action for plan in EXPECTED}
+    # password_set runs only interactively (INTERACTIVE_RULES), so it is tested separately.
+    assert set(AUDIT_ACTIONS) == set(ACTIONS) == {plan.action for plan in EXPECTED} | {"password_set"}
+
+
+def test_password_plan_command_is_interactive_only():
+    from pyoctopus.core.command_rules import INTERACTIVE_RULES
+    plan = AccountPlan("password_set", "bob")
+    assert plan.argv == ("passwd", "--", "bob") and plan.audit_command == ["sudo", "-k", "--", "passwd", "--", "bob"]
+    INTERACTIVE_RULES["passwd"](plan.argv[1:])
+    with pytest.raises(CommandNotAllowed):
+        ARGUMENT_RULES["passwd"](plan.argv[1:])               # never through a normal, captured run
 
 
 @pytest.mark.parametrize("plan", list(EXPECTED), ids=lambda p: p.action)

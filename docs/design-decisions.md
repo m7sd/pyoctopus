@@ -527,6 +527,99 @@ Implemented as proposed and approved in Stage 4.1 ("Proposed SSH public-key desi
   - A write failure (e.g. a full disk) is audited as `error`.
 - **Tests.** `app_context` allows exports only under a fake home and fake `/tmp` in `tmp_path`. The VM test copies the real database with SQLite's backup API from a read-only connection and exports the copy to `tmp_path`, so the real database and host configuration are not modified.
 
+## Stage 8.2: Setting passwords (with re-authentication) and managing groups
+
+This revises a Stage 4.1 decision ("password setting outside PyOctopus") at the user's request, under one condition: before any password is set, the administrator must prove who they are.
+
+- **How a password is set (`p`, and the offer after creating a user):**
+  - After the confirmation dialog, which shows `sudo -k -- passwd -- USER`, the TUI is suspended, exactly as for `a`. The command runs attached to the real terminal.
+  - **`-k` with a command makes sudo ignore cached credentials for that one command.** This is documented for both classic sudo and sudo-rs. So sudo always asks for the administrator's own password, even right after `a`. Then passwd asks for the new password twice.
+  - Nothing is captured and no password is ever passed as an argument or on stdin, so PyOctopus never sees, stores or logs either password. The audit trail records only the command, the outcome and the resulting password state (`P`).
+- **The identity check must be real.** Before planning, and again just before running, PyOctopus runs `sudo -n -k -- true`:
+  - "a password is required" means sudo will ask;
+  - success means sudo would not ask (a NOPASSWD rule, or running as root). Setting the password is then **refused**, because the identity cannot be confirmed, and the message gives the manual command instead;
+  - an unclear answer is also refused.
+  - **Limitation:** the probe checks the rule for `true`. A NOPASSWD rule written for `passwd` alone would not be detected.
+- **The shape is interactive-only.** `passwd -- USER` is not in `ARGUMENT_RULES`, so `CommandRunner.run` (captured, non-interactive) refuses it. It is in a separate `INTERACTIVE_RULES` table used only by `run_reauthenticated`, which never runs as root and returns no output.
+- **Policy.**
+  - Human accounts only: root, system accounts and unknown accounts are refused.
+  - **Warnings** in the dialog:
+    - the account is yours, or an administrator's;
+    - its password is locked (a new password also unlocks it);
+    - it has no password yet;
+    - it is disabled (expired), so it still cannot log in.
+  - **Outcome.** Interrupting (Ctrl+C) is recorded as `cancelled`, a 5-minute timeout as `timeout`. A failure (wrong sudo password, mismatched or rejected new password) is reported without retrying. Success is verified with `passwd --status`.
+- **Groups (`c` / `d` on the Groups tab).**
+  - **Create:** `groupadd -- GROUP` with no GID or other option, so groupadd assigns the next GID in GID_MIN..GID_MAX (now read from login.defs). It is refused when:
+    - the name is invalid or reserved;
+    - the group exists, locally or in any NSS source;
+    - a user has that name.
+  - **Delete:** `groupdel -- GROUP` (never `-f`), after typing the group name. It is refused for:
+    - protected names (sudo, adm, docker, root, shadow …);
+    - GIDs outside GID_MIN..GID_MAX;
+    - any user's primary group;
+    - a group whose GID changed since it was shown.
+    - Supplementary members are listed, as is the note that files keep the old GID.
+  - **The argument rules** accept exactly those two shapes, and refuse the protected names too, so a corrupted plan never runs.
+- **Database migration 0003.** `user_activity` gains the `password_set` operation. `username` may be NULL, but only for `group_create` / `group_delete` rows, which record the group in `group_name`. Rows are copied unchanged, as in 0002.
+- **Audit.** The actions are `user.password_set`, `group.create` and `group.delete`, in module `users`, with linked `user_activity` rows. Audit & Reporting shows and exports them like every other action.
+
+## Local authentication failures in the Security scan (module 6)
+
+- **What it covers.** Failed password attempts on the machine itself: `su`, `sudo`, the text console, the login screen and polkit. SSH is left out, because the SSH checks already count it. Any other network login (one whose PAM line names a remote host in `rhost=`) is left out too.
+- **Where the lines come from.**
+  - `/var/log/auth.log` is read once per scan and shared with the SSH checks.
+  - If it can't be read, the scan falls back to the journal's auth and authpriv facilities: `journalctl SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 --since=-24h --output=short-iso --no-pager --quiet`. That is a second exact, read-only shape in the `journalctl` argument rule. It runs unprivileged first, then with sudo.
+- **Counting each attempt once.**
+  - Each PAM `authentication failure` line is one attempt.
+  - `su` also logs `FAILED SU (to X) Y`, and classic `sudo` logs `N incorrect password attempts`. These count only for attempts that have no PAM line with the same program, user and account in the 5 minutes before. This avoids double counting while still working when PAM logs elsewhere.
+  - sudo-rs (Ubuntu 25.10+) is covered through its PAM lines.
+- **Who and what.**
+  - Each failure is shown as `user -> account tried`: the `ruser=` of the PAM line, else its `logname=`. When the user tried their own password (sudo), it is shown once, as `msd`.
+  - Attempts at the login screen or text console have no source user. They are grouped as `(login screen)` or `(text console)`.
+- **Severity.**
+  - `Failed local logins (24 h)` is INFO: the count and the top three pairs, with a breakdown by program.
+  - `Repeated local failures (24 h)` is WARN when one user fails at least `failed_ssh_attempts` times within `failed_ssh_window_minutes`. These are the same thresholds as SSH: 5 within 10 minutes.
+  - A burst is stored in `security_events` (`local_auth_failures`, medium, `src_ip` NULL, idempotent by fingerprint). There is no pop-up: the finding appears on the next scan.
+- **No blocking.** Local attempts have no IP address. These findings carry `blockable=False`, so `b` refuses before the sudo check and explains why. The remediation points to User & Access instead: `l` locks the password or disables the account, and `d` deletes it.
+
+## sudo credentials that expire while PyOctopus runs
+
+- **The problem.** PyOctopus checked sudo once, when `a` was pressed, and then trusted that answer. sudo forgets the password after its timestamp timeout (about 15 minutes), so the header could say `user + sudo authenticated` for hours while every privileged read or action was quietly refused.
+- **How it is detected.**
+  - When sudo refuses a privileged command because it needs a password, `CommandRunner.run` already marks the result `DENIED`. It now also calls `runner.on_sudo_refused` (see `_SUDO_DENIED_MARKERS`).
+  - `AppContext.sudo_refused` sets `sudo_cached` to False under a lock, and tells its listeners once per change (authenticated → not authenticated).
+  - **No extra sudo calls are made to check.** Polling with `sudo -n true` would write a line to the auth log every time. `sudo -v` would also keep the credentials alive forever, which would defeat sudo's timeout. The refusal itself is the evidence.
+  - While the Dashboard is open, the live firewall read (every 30 s) notices an expiry within about half a minute. Elsewhere, it is noticed at the next privileged read or action.
+- **What the interface does.**
+  - The app's listener posts a thread-safe `SudoExpired` message. It never blocks the worker thread that saw the refusal, so a worker can't hang while the app shuts down.
+  - On the UI thread it updates the header, refreshes the Dashboard and Firewall views, and re-scans Security when visible. It shows one warning: "press 'a' to authenticate again".
+  - User & Access drops the password and expiry values it read with sudo at once, so they are never shown as current. A read that raced with the expiry (some of its commands were refused) is discarded rather than shown as "unavailable".
+  - A security scan during which sudo expired is labelled "(no sudo)", with a note.
+  - The check that `a` itself makes (`sudo -n -- true` after `sudo -v`) is not treated as an expiry: `a` reports its own result.
+
+## Effective permissions in the user details (User & Access)
+
+- **What it shows.** `Enter` on a user now has an **Effective permissions** section, which replaces the old "group membership is not proof of sudo (unverified)" note.
+  - **Sudo rules:** what sudo itself says the account may run, from `sudo -n -l -U USER` (sudo-rs 0.2.13 supports `-l` with `-U`, checked on the evaluation VM).
+    - Defaults sections are left out.
+    - `(ALL) ALL`-style rules are labelled "full administrator", and NOPASSWD rules "without a password".
+    - "none: sudo refuses this account" when sudo says the account is not allowed.
+    - Without sudo it says "needs sudo (press 'a')". A failed or unrecognised read shows the error.
+    - All text is sanitised.
+  - **Group capabilities:** plain-language notes for sensitive memberships:
+    - `adm` / `systemd-journal`: log access;
+    - `docker` / `lxd` / `incus-admin` / `libvirt`: root-equivalent control;
+    - `sudo` / `admin`: the default sudo rule;
+    - `root` / `shadow` / `disk` / `kmem`.
+  - **Can authenticate:** whether a locked password or an expired account currently stops the account (logins, `su`, its own `sudo`), plus a note for `nologin` shells.
+- **How the rules are read.**
+  - `sudo` stays off the allowlist of `CommandRunner.run()`. Only the dedicated `CommandRunner.list_sudo_rules(user)` runs it, after `command_rules.sudo_list`, which accepts exactly `-l -U USER` with a canonical username (no command, `-u`, `-g`, `-ll` or other option).
+  - It runs as the administrator, with cached credentials, never prompting.
+  - Listing output can say that the *listed* user "is not allowed to run sudo", so only the missing-credentials messages count as sudo refusing the administrator.
+  - The read happens in a thread once the details modal is open ("reading…" until then). It is read-only and not audited, like the password and expiry reads; sudo logs it.
+- **Future work: delegated roles.** Granting a user only some administrative commands (for example "may restart services") belongs in validated drop-in files in `/etc/sudoers.d/`, written through `visudo -cf` with anti-lockout checks, and not in permissions inside PyOctopus. A user with sudo can always bypass an in-app permission from a terminal. A sudoers mistake can lock every administrator out, so this is left for future work.
+
 ## ServAnvil ideas deliberately not adopted
 
 - **Running the whole application as root.** It conflicts with least privilege.
