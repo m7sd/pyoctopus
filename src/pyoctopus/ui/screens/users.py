@@ -840,7 +840,7 @@ class AccountsView(LiveRefresh, Vertical):
         if user.name == self.ctx.privileges.user:
             text.append_text(Text("This is the account running PyOctopus.\n", "dim"))
         if self._passwords.error:
-            text.append_text(fmt.plain(self._passwords.error + "\n", "dim"))
+            text.append_text(fmt.plain(self._passwords.error, "dim").append("\n"))
         text.append("\nEffective permissions\n", "bold underline")
         line("Sudo rules", _sudo_rules_text(sudo_rules))
         line("Group capabilities", _capabilities_text(snap.groups_of(user.name)))
