@@ -22,15 +22,9 @@ def _xdg_dir(env_var: str, default: str) -> Path:
 class Thresholds:
     failed_ssh_attempts: int = 5
     failed_ssh_window_minutes: int = 10
-    # CPU levels (services/alerts.py): elevated is informational; warning and critical need the
-    # value to stay at or above the level for the given number of seconds.
-    cpu_elevated_percent: float = 70.0
-    cpu_warning_percent: float = 75.0
-    cpu_warning_seconds: float = 30.0
-    cpu_critical_percent: float = 90.0
-    cpu_critical_seconds: float = 15.0
-    memory_percent_alert: float = 60.0
-    disk_percent_alert: float = 60.0
+    cpu_percent_alert: float = 90.0
+    memory_percent_alert: float = 90.0
+    disk_percent_alert: float = 90.0
     # Dashboard health only: memory or / this full is close to exhaustion (services/health.py).
     memory_percent_critical: float = 95.0
     disk_percent_critical: float = 95.0

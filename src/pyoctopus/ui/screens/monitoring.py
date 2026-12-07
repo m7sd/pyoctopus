@@ -17,7 +17,7 @@ from textual.worker import Worker, WorkerState
 from pyoctopus.context import AppContext
 from pyoctopus.core.errors import DatabaseError, ValidationError
 from pyoctopus.core.results import ActionResult
-from pyoctopus.services.alerts import AlertUpdate, CpuStatus
+from pyoctopus.services.alerts import AlertUpdate
 from pyoctopus.services.monitoring import (
     ConnectionStats,
     CpuStats,
@@ -31,7 +31,7 @@ from pyoctopus.services.monitoring import (
 )
 from pyoctopus.ui import format as fmt
 from pyoctopus.ui.errors import guarded, notify_result
-from pyoctopus.ui.screens.live import LiveRefresh, notify_alerts
+from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.ui.widgets.dialogs import ConfirmDialog
 
 log = logging.getLogger(__name__)
@@ -124,7 +124,6 @@ class MonitoringView(LiveRefresh, Vertical):
         self._processes: ProcessStats | None = None
         self._row_processes: dict[str, ProcessInfo] = {}
         self._terminating = False
-        self._cpu_status: CpuStatus | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("System Monitoring", classes="module-title")
@@ -182,8 +181,6 @@ class MonitoringView(LiveRefresh, Vertical):
 
     def apply(self, result: tuple[str, Any, AlertUpdate | None]) -> None:
         section, data, alerts = result
-        if section == "cpu" and alerts is not None:
-            self._cpu_status = alerts.cpu
         # Redrawing clears the table, which moves its cursor back to the first row; put it back so a
         # periodic refresh does not undo keyboard navigation. (Processes restore the selection by PID.)
         table = self.query_one(f"#{section}-table", DataTable)
@@ -197,7 +194,12 @@ class MonitoringView(LiveRefresh, Vertical):
             Text(f"{title} · updated {fmt.local_time_now()} · refresh every {self.refresh_interval:g} s", "dim"))
 
     def discard(self, result: tuple[str, Any, AlertUpdate | None]) -> None:
-        notify_alerts(self, result[2])
+        alerts = result[2]
+        if alerts:
+            for message in alerts.raised:
+                self.app.notify(message, title="Threshold alert", severity="warning", markup=False)
+            for message in alerts.errors:
+                self.app.notify(message, title="Alert not saved", severity="error", markup=False)
 
     def apply_error(self, error: BaseException) -> None:
         self.query_one("#mon-status", Static).update(
@@ -226,8 +228,7 @@ class MonitoringView(LiveRefresh, Vertical):
         load = ("Load average (1/5/15 min): " + " ".join(f"{v:.2f}" for v in cpu.load_average)
                 if cpu.load_average else None)
         cores = f"Logical cores: {cpu.logical_cores or fmt.NA} · physical cores: {cpu.physical_cores or fmt.NA}"
-        self._summary("cpu", Text("Total ").append_text(fmt.bar(cpu.percent, 30)), fmt.cpu_status(self._cpu_status),
-                      load, cores, *cpu.notes)
+        self._summary("cpu", Text("Total ").append_text(fmt.bar(cpu.percent, 30)), load, cores, *cpu.notes)
         for index, value in enumerate(cpu.per_core):
             table.add_row(fmt.plain(f"cpu{index}"), fmt.bar(value, 30))
 
@@ -409,10 +410,8 @@ class MonitoringView(LiveRefresh, Vertical):
                         thread=True, exit_on_error=False)
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
-        # Refresh workers are handled by LiveRefresh.on_worker_state_changed, which Textual calls
-        # itself (it runs the handler of every class in the MRO). Calling it here as well applied
-        # each refresh twice, so every alert pop-up appeared twice.
         if event.worker.group != TERMINATE_GROUP:
+            super().on_worker_state_changed(event)
             return
         if event.state is WorkerState.SUCCESS:
             self._terminating = False

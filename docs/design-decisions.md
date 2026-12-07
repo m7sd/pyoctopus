@@ -116,24 +116,9 @@ Each start-up records one audited privileged action, `session.sudo_check`.
   - Your own processes receive SIGTERM through psutil. Other users' processes are signalled with the fixed template `kill -s TERM <validated pid>` through `sudo -n`, and the confirmation dialog shows that exact command.
   - Success is recorded only after the same PID and start time are confirmed gone (or a zombie) within 3 s. Otherwise the outcome is `failure`, `timeout` or `error`, with the observed state described.
   - If the audit update fails after the signal was sent, the user is told that the signal was sent and that the audit entry may still say `pending`.
-- **Alerts.** Memory and disk alerts use hysteresis:
-  - A warning is recorded once, when a value crosses its threshold.
+- **Alerts.** Alerts use hysteresis:
+  - A warning is recorded once, when a value crosses its threshold. CPU must stay high for 3 consecutive samples.
   - Recovery is recorded once, when the value falls 5 points below the threshold.
-  - Levels: 60 % for memory and every disk (`Thresholds` in `config.py`), so recovery is recorded below 55 %. The level was lowered from 90 % so that an alert can be shown safely on the evaluation VM: memory or disk never has to be pushed close to exhaustion. The Dashboard health "Warning" uses the same level; "Critical" stays at 95 %.
-- **CPU alert levels (`CpuTracker` in `services/alerts.py`).** CPU has four levels instead of one threshold:
-
-  | CPU usage | Level | Behaviour |
-  |---|---|---|
-  | below 70 % | Normal | nothing |
-  | 70 % or more | Elevated | shown in the CPU tile and the Monitoring CPU tab only; no pop-up, not recorded |
-  | 75 % or more **for 30 s** | Warning | one warning pop-up and one `cpu_warning` event (severity `warning`) |
-  | 90 % or more **for 15 s** | Critical | one red pop-up (10 s) and one `cpu_critical` event (severity `error`) |
-
-  - **Duration-based.** Each level has a timer that starts with the first reading at or above it, and restarts as soon as one reading falls below it. A 2-second spike, or CPU that swings around 75 %, never alerts. Readings more than 10 s apart (the screen was hidden) restart the timers, as nothing is known about the time in between.
-  - **Going down is immediate.** Critical falls back to Warning as soon as CPU is below 90 % but still at 75 % or more ("eased" pop-up, recorded as `cpu_warning`), and Warning or Critical ends as soon as CPU is below 75 % (one "CPU recovered" pop-up, `cpu_recovered` event). Waiting for a duration on the way down as well would keep a red alert on screen after the load is gone. Going up again needs the full duration, so a value hovering around a level cannot produce a pop-up on every refresh.
-  - **No duplicates.** A pop-up and a database row are produced only when the level changes; readings that keep the level produce neither, however the percentage moves. Normal ↔ Elevated changes are shown on screen only.
-  - **Readings.** The CPU percentage is still `psutil.cpu_percent(interval=None)` in the refresh worker, every 2 s (`Settings.refresh_interval`). psutil measures from the previous call, so each reading is the average over the last ~2 s, the same value as `cpu_percent(interval=2)` but without blocking a thread for 2 s.
-  - The levels and durations are `Thresholds.cpu_*` in `config.py`; the System health CPU check follows the same level (below).
   - Limitation: alerts are evaluated only while the Dashboard or System Monitoring is visible, and alert state resets when PyOctopus restarts.
 - **Allowlist.** It grew to `true, systemctl, loginctl, ufw, kill`, and a test pins that exact set. The allowlist is still per executable, so the safety of `ufw` and `kill` relies on the services using fixed argument templates.
 
@@ -177,9 +162,8 @@ An audit against the Stage 1–3 requirements found two Dashboard items missing:
   - This is an overview only. Starting, stopping and inspecting services belongs to the Service Management module.
 - **System health (`services/health.py`).**
   - A pure function over readings the Dashboard already takes: CPU, memory, `/`, failed services and the UFW state.
-  - **Warning:** memory or `/` at the threshold-alert level (60 % by default), the CPU alert at its Warning level, a failed service, or UFW inactive / disabled at boot. Memory and disk checks apply to the current sample; unlike alerts, no sustained period is required.
-  - **Critical:** memory or `/` at 95 % or more (`Thresholds.memory_percent_critical` / `disk_percent_critical`), i.e. close to exhaustion, or the CPU alert at its Critical level.
-  - **CPU follows the CPU alert level**, not the single reading, so the health line, the CPU tile and the pop-ups always agree: a one-off 100 % reading is still "ok", and Elevated is informational ("ok"). Earlier, CPU alone could never make health Critical; with the explicit Critical CPU level (90 %+ for 15 s) it now does.
+  - **Warning:** CPU, memory or `/` at the threshold-alert level (90 % by default), a failed service, or UFW inactive / disabled at boot. Resource checks apply to the current sample; unlike alerts, no sustained period is required.
+  - **Critical:** memory or `/` at 95 % or more (`Thresholds.memory_percent_critical` / `disk_percent_critical`), i.e. close to exhaustion. CPU alone is never critical: a busy CPU slows the host, while a full disk or exhausted memory breaks services.
   - **Healthy:** no warning or critical check, and CPU, memory and `/` were all read.
   - **Unknown:** CPU, memory or `/` could not be read (and nothing is wrong elsewhere). These three are essential, so their absence never produces "Healthy". Services and firewall may be legitimately unavailable (no systemd in a container, no UFW); they are listed as "not checked" without blocking "Healthy".
   - The issues are listed critical first, then warnings.

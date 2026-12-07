@@ -12,13 +12,13 @@ from textual.widgets import DataTable, Static
 
 from pyoctopus.context import AppContext
 from pyoctopus.core.errors import DatabaseError
-from pyoctopus.services.alerts import AlertUpdate, CpuStatus
+from pyoctopus.services.alerts import AlertUpdate
 from pyoctopus.services.firewall_status import FirewallState
 from pyoctopus.services.health import CRITICAL, ESSENTIAL, HEALTHY, UNKNOWN, WARNING, HealthReport, assess_health
 from pyoctopus.services.monitoring import CpuStats, DiskInfo, HostInfo, MemoryStats, SessionStats
 from pyoctopus.services.service_status import ServiceOverview
 from pyoctopus.ui import format as fmt
-from pyoctopus.ui.screens.live import LiveRefresh, notify_alerts
+from pyoctopus.ui.screens.live import LiveRefresh
 from pyoctopus.ui.widgets.brand import BrandHeader
 
 TILE_BAR = 14
@@ -91,7 +91,7 @@ class DashboardView(LiveRefresh, VerticalScroll):
             firewall_configured=firewall_configured, firewall_live=firewall_live, services=services,
             health=assess_health(cpu=cpu, memory=memory, root_disk=root, services=services,
                                  firewall_configured=firewall_configured, firewall_live=firewall_live,
-                                 thresholds=ctx.settings.thresholds, cpu_status=alerts.cpu),
+                                 thresholds=ctx.settings.thresholds),
             audit_rows=audit_rows, alert_rows=alert_rows, alerts=alerts, db_error=db_error,
         )
 
@@ -99,7 +99,7 @@ class DashboardView(LiveRefresh, VerticalScroll):
 
     def apply(self, data: DashboardData) -> None:
         self._tile("system", self._system_text(data.host))
-        self._tile("cpu", self._cpu_text(data.cpu, data.alerts.cpu))
+        self._tile("cpu", self._cpu_text(data.cpu))
         self._tile("memory", self._memory_text(data.memory))
         self._tile("disk", self._disk_text(data.root_disk))
         self._tile("firewall", self._firewall_text(data.firewall_configured, data.firewall_live))
@@ -117,7 +117,10 @@ class DashboardView(LiveRefresh, VerticalScroll):
         self._notify_alerts(data.alerts)
 
     def _notify_alerts(self, alerts: AlertUpdate) -> None:
-        notify_alerts(self, alerts)
+        for message in alerts.raised:
+            self.app.notify(message, title="Threshold alert", severity="warning", markup=False)
+        for message in alerts.errors:
+            self.app.notify(message, title="Alert not saved", severity="error", markup=False)
 
     def apply_error(self, error: BaseException) -> None:
         self.query_one("#dash-status", Static).update(
@@ -155,11 +158,10 @@ class DashboardView(LiveRefresh, VerticalScroll):
         text.append("\nPrivilege: ", "bold").append(p.label, "green" if self.ctx.sudo_available else "yellow")
         return text
 
-    def _cpu_text(self, cpu: CpuStats, status: CpuStatus | None = None) -> Text:
+    def _cpu_text(self, cpu: CpuStats) -> Text:
         if cpu.error:
             return fmt.unavailable(cpu.error)
         text = fmt.bar(cpu.percent, TILE_BAR)
-        text.append("\n").append_text(fmt.cpu_status(status))
         if cpu.load_average:
             one, five, fifteen = cpu.load_average
             text.append(f"\nLoad average: {one:.2f} {five:.2f} {fifteen:.2f}")

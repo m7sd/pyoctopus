@@ -80,7 +80,7 @@ Start PyOctopus in a second SSH session: `.venv/bin/pyoctopus --db ~/pyoctopus-v
 | Dashboard › Root filesystem, Monitoring › Disks | `df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay` | Same mounts and sizes; no snap/tmpfs rows in PyOctopus |
 | Dashboard › Running services | `systemctl list-units --type=service --state=running --no-legend \| wc -l` and `systemctl --failed --type=service` | Same running count (it may lag up to 10 s); every failed unit is listed |
 | Dashboard › Active users | `who`, `loginctl list-sessions` | The same users |
-| Dashboard › System health | The rows above and the Firewall tile | "Healthy" only when CPU, memory and `/` are below 60 %, no service has failed and UFW is enabled. "Warning" at 60 %, a failed service or UFW off; "Critical" when memory or `/` is at 95 % or more; each reason is listed. An unreadable CPU, memory or `/` gives "Unknown", never "Healthy" |
+| Dashboard › System health | The rows above and the Firewall tile | "Healthy" only when CPU, memory and `/` are below 90 %, no service has failed and UFW is enabled. "Warning" at 90 %, a failed service or UFW off; "Critical" when memory or `/` is at 95 % or more; each reason is listed. An unreadable CPU, memory or `/` gives "Unknown", never "Healthy" |
 | Monitoring › Network | `ip -br addr`, `cat /sys/class/net/<if>/statistics/rx_bytes` | Same interfaces and IPv4 addresses; totals agree |
 | Monitoring › Network rates | `curl -o /dev/null http://<host-machine>/bigfile` | RX/s rises during the download |
 | Monitoring › Connections | `ss -tunap` (without sudo) | Same listening ports; process names shown only for your own processes |
@@ -160,15 +160,13 @@ Start PyOctopus in a second SSH session: `.venv/bin/pyoctopus --db ~/pyoctopus-v
 
 Keep the **Dashboard visible** throughout. Alerts are evaluated only while the Dashboard or System Monitoring is on screen (see the limitations in `docs/design-decisions.md`).
 
-1. **CPU (safe):** run `stress-ng --cpu $(nproc) --timeout 40s`.
-   - The CPU tile first shows "Status: Elevated" and a line counting up, such as "90%+ for 6 s (critical at 15 s)".
-   - After about 15 s of sustained load, expect exactly one red "CRITICAL: CPU usage" pop-up, "Status: CRITICAL" in the tile, "Critical — CPU critical at …" in System health and a `cpu_critical` row in Recent alerts; nothing more while the load continues.
-   - After the load stops, expect one "CPU recovered" pop-up and one `cpu_recovered` event.
-   - **Warning level:** `stress-ng --cpu $(nproc) --cpu-load 80 --timeout 45s` keeps CPU near 80 %: after about 30 s expect one "CPU warning" pop-up and a `cpu_warning` event.
-2. **Memory (optional) [console, snapshot].** The memory alert level is 60 %, so the test only needs to bring the VM's memory use above that. Start from the console on a fresh snapshot anyway: if other programs already use a lot of RAM, the extra load can still trigger the kernel's OOM killer, which may kill sshd or PyOctopus:
+1. **CPU (safe):** run `stress-ng --cpu $(nproc) --timeout 30s`.
+   - After about 6 s of sustained load, expect exactly one "CPU usage is …%" alert, not one per refresh.
+   - After the load stops, expect one `cpu_recovered` event.
+2. **Memory (optional) [console, snapshot].** Filling RAM can trigger the kernel's OOM killer, which may kill sshd or PyOctopus. Only run it from the console on a fresh snapshot:
 
    ```bash
-   stress-ng --vm 1 --vm-bytes 70% --timeout 30s
+   stress-ng --vm 1 --vm-bytes 92% --timeout 30s
    ```
 
    Expect one `memory_threshold` warning and one `memory_recovered` event.
