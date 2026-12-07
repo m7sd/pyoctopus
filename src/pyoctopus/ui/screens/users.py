@@ -445,8 +445,9 @@ class AccountsView(LiveRefresh, Vertical):
         self._continuations[worker] = then
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        # Refresh workers: Textual itself also calls LiveRefresh.on_worker_state_changed (it runs
+        # the handler of every class in the MRO), so calling it here applied each refresh twice.
         if event.worker.group != ACCOUNT_GROUP:
-            super().on_worker_state_changed(event)
             return
         if event.state is WorkerState.SUCCESS:
             self._continuations.pop(event.worker)(event.worker.result)

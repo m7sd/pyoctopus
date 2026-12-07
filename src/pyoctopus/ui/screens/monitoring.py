@@ -410,8 +410,9 @@ class MonitoringView(LiveRefresh, Vertical):
                         thread=True, exit_on_error=False)
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        # Refresh workers: Textual itself also calls LiveRefresh.on_worker_state_changed (it runs
+        # the handler of every class in the MRO), so calling it here applied each refresh twice.
         if event.worker.group != TERMINATE_GROUP:
-            super().on_worker_state_changed(event)
             return
         if event.state is WorkerState.SUCCESS:
             self._terminating = False
