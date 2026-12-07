@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from rich.text import Text
 
 from pyoctopus.core.sanitize import sanitize
+from pyoctopus.services.alerts import CpuStatus
 
 __all__ = ["sanitize"]
 
@@ -66,6 +67,26 @@ def bar(value: float | None, width: int = 20) -> Text:
     text = Text("█" * filled, style=level_style(value))
     text.append("░" * (width - filled), style="dim")
     text.append(f" {value:5.1f}%")
+    return text
+
+
+CPU_LEVEL_STYLES = {
+    "normal": ("Normal", "green"),
+    "elevated": ("Elevated", "cyan"),
+    "warning": ("WARNING", "bold yellow"),
+    "critical": (" CRITICAL ", "bold white on red"),
+}
+
+
+def cpu_status(status: CpuStatus | None) -> Text:
+    """The CPU alert level, and how long CPU has stayed above the next level while its timer runs."""
+    if status is None:
+        return Text("Status: measuring…", style="dim")
+    label, style = CPU_LEVEL_STYLES.get(status.level, (status.level, ""))
+    text = Text("Status: ", style="bold").append(label, style=style)
+    if status.pending is not None:
+        text.append(f"\n{status.pending_threshold:g}%+ for {status.pending_seconds:.0f} s "
+                    f"({status.pending} at {status.pending_needed:g} s)", style="dim")
     return text
 
 

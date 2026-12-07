@@ -93,3 +93,14 @@ def test_log_formatter_escapes_control_characters():
     from pyoctopus.core.logging_setup import SafeFormatter
     record = logging.LogRecord("pyoctopus.x", logging.INFO, __file__, 1, "proc=%s", ("e\x1b[2Jvil\u202e",), None)
     assert SafeFormatter("%(message)s").format(record) == "proc=e\\x1b[2Jvil\\u202e"
+
+
+def test_cpu_status_labels_and_pending_timer():
+    from pyoctopus.services.alerts import CpuStatus
+    assert fmt.cpu_status(None).plain == "Status: measuring…"
+    assert fmt.cpu_status(CpuStatus("normal", 20.0)).plain == "Status: Normal"
+    elevated = fmt.cpu_status(CpuStatus("elevated", 80.0, "warning", 75.0, 12.0, 30.0))
+    assert elevated.plain == "Status: Elevated\n75%+ for 12 s (warning at 30 s)"
+    critical = fmt.cpu_status(CpuStatus("critical", 95.0))
+    assert critical.plain == "Status:  CRITICAL "
+    assert any("red" in str(span.style) for span in critical.spans)

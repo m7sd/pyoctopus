@@ -16,9 +16,23 @@ import logging
 from typing import Any
 
 from textual.timer import Timer
+from textual.widget import Widget
 from textual.worker import Worker, WorkerState
 
+from pyoctopus.services.alerts import AlertUpdate
+
 log = logging.getLogger(__name__)
+
+
+def notify_alerts(widget: Widget, alerts: AlertUpdate | None) -> None:
+    """Pop-ups for the alert changes of one refresh; a refresh that changed nothing shows none."""
+    if alerts is None:
+        return
+    for notice in alerts.notices:
+        widget.app.notify(notice.message, title=notice.title, severity=notice.severity,  # type: ignore[arg-type]
+                          timeout=notice.timeout, markup=False)
+    for message in alerts.errors:
+        widget.app.notify(message, title="Alert not saved", severity="error", markup=False)
 
 
 class LiveRefresh:

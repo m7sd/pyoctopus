@@ -270,3 +270,31 @@ async def test_cancel_with_failing_audit_still_sends_nothing(app_context, fake_p
         assert proc.terminate_calls == 0
         assert any("nothing was sent" in n.message and "could not be audited" in n.message
                    for n in app._notifications)
+
+
+async def test_cpu_tab_shows_the_cpu_status(app_context, fake_ps):
+    from tests.ui.test_dashboard import stepped_alerter
+    fake_ps.cpu_total = 80.0
+    stepped_alerter(app_context)
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=(140, 50), notifications=True) as pilot:
+        view = await open_tab(pilot, app, "cpu")
+        summary = str(app.query_one("#cpu-summary", Static).render())
+        assert "Status: Elevated" in summary and "75%+ for" in summary and "(warning at 30 s)" in summary
+        await wait_for_refresh(pilot, view, runs=17)
+        assert "Status: WARNING" in str(app.query_one("#cpu-summary", Static).render())
+        warnings = [n for n in app._notifications if n.title == "CPU warning"]
+        assert len(warnings) == 1 and "80.0%" in warnings[0].message
+
+
+async def test_each_refresh_is_applied_once(app_context, monkeypatch):
+    """Regression: the view also called LiveRefresh's handler, which Textual already calls, so each
+    refresh was rendered twice and each alert pop-up appeared twice."""
+    app = PyOctopusApp(app_context)
+    async with app.run_test(size=(140, 50)) as pilot:
+        view = await open_tab(pilot, app, "cpu")
+        applied = []
+        real_apply = view.apply
+        monkeypatch.setattr(view, "apply", lambda result: (applied.append(id(result)), real_apply(result)))
+        await wait_for_refresh(pilot, view, runs=3)
+        assert applied and len(applied) == len(set(applied))
