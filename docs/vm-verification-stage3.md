@@ -1,6 +1,6 @@
 # Stage 3 VM verification: Dashboard and System Monitoring
 
-Run these steps only on the **isolated Ubuntu Server 24.04 LTS VM**, never on the development host. Record each result (pass/fail plus the actual numbers) for the FYP evaluation chapter.
+Run these steps only on an **isolated, disposable VM** (development and verification testing used Ubuntu 26.04.1 LTS with Python 3.14 and sudo-rs), never on a production or shared machine. Record each result (pass/fail plus the actual numbers) for the FYP evaluation chapter.
 
 Some readings can only be compared with tolerances: memory and disk usage change between two commands run seconds apart.
 
@@ -85,7 +85,7 @@ Start PyOctopus in a second SSH session: `.venv/bin/pyoctopus --db ~/pyoctopus-v
 | Monitoring › Network rates | `curl -o /dev/null http://<host-machine>/bigfile` | RX/s rises during the download |
 | Monitoring › Connections | `ss -tunap` (without sudo) | Same listening ports; process names shown only for your own processes |
 | Monitoring › Processes | `ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu \| head` | Same top processes (CPU % differs slightly because the sampling windows differ) |
-| Dashboard › Sessions, Monitoring › Sessions | `who`, `loginctl list-sessions` | Same users; on 24.04 the source should be `utmp` |
+| Dashboard › Sessions, Monitoring › Sessions | `who`, `loginctl list-sessions` | Same users; on Ubuntu 26.04 there is no `/run/utmp`, so the source is `loginctl`; on 24.04 it would be `utmp` |
 | Dashboard › Firewall (UFW) | `grep ENABLED /etc/ufw/ufw.conf`, `sudo ufw status` | "Configured" matches `ENABLED`; "Live" matches `ufw status` once authenticated |
 
 ## 3. Unavailable-data and display-safety behaviour
