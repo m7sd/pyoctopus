@@ -15,7 +15,7 @@ Module numbers (1–7, also the shortcut keys) are not development stages: Dashb
 
 ## Requirements
 
-- Ubuntu 22.04+ or Debian 12+ (developed on Ubuntu 26.04, evaluated on an Ubuntu Server 24.04 VM)
+- Ubuntu 24.04+ or Debian 12+ (both ship Python 3.11 or newer; Ubuntu 22.04 ships Python 3.10 and is not supported) (developed on Ubuntu 26.04, evaluated on an Ubuntu Server 24.04 VM)
 - Python 3.11 or newer
 - An ordinary user account that is a member of `sudo` (for administrative actions) and `adm` (for reading system logs)
 
